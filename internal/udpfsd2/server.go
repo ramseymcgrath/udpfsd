@@ -290,7 +290,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 	var evict *peer
 	s.mu.Lock()
 	pr, existed := s.peers[h.SessionID]
-	resumed := false // a new session (R20: its duplicates say 0 too)
+	resumed := false // a new session is fresh (R22)
 	if !existed {
 		if len(s.peers) >= s.cfg.MaxSessions {
 			evict = s.oldestLocked()

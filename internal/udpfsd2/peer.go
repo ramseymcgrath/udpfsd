@@ -64,25 +64,20 @@ type peer struct {
 	rebinds   atomic.Uint64
 	tagCache  atomic.Pointer[[]string] // metric tags; rebuilt when the peer address changes
 	completed atomic.Uint64            // requests executed (progress marker for stalls)
-	// ran is set when the session starts executing its first request.
-	// Until then the session is "fresh" (R21): it has no handles and
-	// nothing to resume, so every HELLO to it is answered resumed = 0.
+	// ran is set when the session accepts its first request (into its
+	// queue). Until then the session is "fresh": it has no handles and
+	// nothing to resume. R22: every HELLO_ACK's resumed flag is exactly
+	// ran, for a reset and for a same-epoch duplicate alike.
 	ran atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu    sync.Mutex
-	epoch uint8
-	gen   uint64 // bumped by every HELLO that resets the session
-	// resumed is the HELLO_ACK resumed flag given to the HELLO that created
-	// the session or last reset it, i.e. the first HELLO of the current
-	// epoch. Duplicates of that HELLO echo it (R20): a server that
-	// recreated the session must keep saying resumed = 0, or a client whose
-	// first HELLO_ACK was lost would re-issue requests with stale handles.
-	resumed  bool
-	dead     bool // a reply hit ErrDeadPeer since the last reset
+	mu       sync.Mutex
+	epoch    uint8
+	gen      uint64 // bumped by every HELLO that resets the session
+	dead     bool   // a reply hit ErrDeadPeer since the last reset
 	fifo     []*req
 	fifoB    int             // request bytes in fifo
 	mutating int             // mutating requests queued or executing (R13)
@@ -140,10 +135,10 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	defer p.mu.Unlock()
 	switch d := epoch - p.epoch; {
 	case d == 0:
-		// Retransmission or another probe of the current epoch: re-answer
-		// with the original flag (R20).
+		// Retransmission or another probe of the current epoch: re-answer.
+		// R22: resumed = whether this session has accepted any request.
 		p.sess.SetMaxPayload(maxPayload)
-		return true, p.resumed && p.ran.Load()
+		return true, p.ran.Load()
 	case d >= 128:
 		return false, false
 	}
@@ -151,13 +146,12 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	p.epoch = epoch
 	p.gen++
 	p.dead = false
-	// R21: a fresh session (no request executed since it was created, e.g.
+	// R22: a fresh session (no request accepted since it was created, e.g.
 	// one a restarted server created from the client's resume HELLO whose
 	// answers were all lost) answers resumed = 0 whatever the epoch delta.
-	p.resumed = p.ran.Load()
 	p.sess.Reset(epoch)
 	p.srv.stats.resets.Add(1)
-	return true, p.resumed
+	return true, p.ran.Load()
 }
 
 func (p *peer) close() {
@@ -210,6 +204,7 @@ func (p *peer) enqueue(m udprdma2.Message) {
 		data:     m.Data,
 		mutating: isMutating(t, len(m.AppHdr)),
 	}
+	p.ran.Store(true) // R22: a request was accepted; the session is not fresh
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if old := p.pending[r.id]; old != nil && old.fp == r.fp {
@@ -268,7 +263,6 @@ func (p *peer) work() {
 		}
 		if r.rep == nil {
 			t0 := time.Now()
-			p.ran.Store(true) // R21: no longer fresh (set before it can open a handle)
 			rep := p.run(r)
 			r.rep = &rep
 			p.completed.Add(1)

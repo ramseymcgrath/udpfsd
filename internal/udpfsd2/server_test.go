@@ -744,3 +744,53 @@ func TestResumeAfterRequestsStillResumed(t *testing.T) {
 		t.Fatalf("read after resume: %v", err)
 	}
 }
+
+// R22 regression: a slow probe settle leaves the server one epoch ahead of
+// the client (probes E and E+1 both reach the server; only E's answer gets
+// through). Requests run, then a stall and a resume at E+1 (a same-epoch
+// HELLO for the server) must be answered resumed = 1 and the handle must
+// still read.
+func TestSlowSettleResumeKeepsHandles(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(11, 512<<10)
+	e.file(t, "f.bin", data)
+	// One-way 200 ms > the 300 ms probe interval / 2: probe E+1 leaves the
+	// client before E's answer comes back, and reaches the server.
+	lnk := linkemu.Config{Delay: 200 * time.Millisecond, Seed: 3}
+	p := newProxy(t, e.srv, lnk, lnk)
+	var acks atomic.Int32
+	p.mu.Lock()
+	p.dropS2C = func(b []byte) bool {
+		typ, _, _, err := udprdma2.Parse(b)
+		// drop the 2nd HELLO_ACK (the answer to probe E+1)
+		return err == nil && typ == udprdma2.TypeHelloAck && acks.Add(1) == 2
+	}
+	p.mu.Unlock()
+	c := dial(t, p.Disc(), 0x5E77, udpfs2client.Options{StallTimeout: 2 * time.Second})
+	srvEpoch := func() uint8 {
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		pr := e.srv.peers[0x5E77]
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return pr.epoch
+	}
+	t.Logf("server epoch %d after probing (HELLO_ACKs seen %d)", srvEpoch(), acks.Load())
+	h, err := c.Open("f.bin", oRDONLY)
+	if err != nil {
+		t.Fatalf("open: %v (stats %+v)", err, c.Stats())
+	}
+	if got, err := c.Read(h, 0, 4096); err != nil || !bytes.Equal(got, data[:4096]) {
+		t.Fatalf("read: %v", err)
+	}
+	if err := c.Resume(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if !c.LastHelloResumed() {
+		t.Fatal("resume after requests ran: resumed = 0 (live handles dropped)")
+	}
+	if got, err := c.Read(h, 8192, 4096); err != nil || !bytes.Equal(got, data[8192:12288]) {
+		t.Fatalf("read after resume: %v", err)
+	}
+	t.Logf("client stats %+v", c.Stats())
+}

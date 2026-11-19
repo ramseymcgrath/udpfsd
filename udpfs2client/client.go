@@ -351,7 +351,16 @@ func (c *Client) probe(sizes []int, timeout time.Duration) (int, udprdma2.Hello,
 					settle = time.After(c.opts.HelloInterval)
 				}
 			case <-settle:
-				return int(best.MaxPayload), *best, nil
+				// A later probe may have reached the server (only its
+				// answer was lost), leaving the server ahead of best: a
+				// request sent in best's epoch would be dropped. Confirm
+				// with one more HELLO past every probe (payload best's);
+				// the session is still fresh, so this is no resume.
+				ack, _, err := c.exchangeLocked(int(best.MaxPayload), epoch, false)
+				if err != nil {
+					return 0, udprdma2.Hello{}, err
+				}
+				return int(ack.MaxPayload), ack, nil
 			case <-interval:
 				break wait
 			case <-deadline:
@@ -366,23 +375,41 @@ func (c *Client) probe(sizes []int, timeout time.Duration) (int, udprdma2.Hello,
 // handshake repeats one HELLO (payload p, epoch) every HelloInterval until
 // it is answered.
 // resumeStep and resumeMaxAdvance bound an unanswered resume (wire spec,
-// "UDPFS over v2"): every resumeStep without an answer the epoch advances
-// by one, at most resumeMaxAdvance past the epoch the handshake started
-// from, so a server that adopted a later epoch than the client knows of
-// (a slow probe settle) is overtaken without walking past the 127-epoch
-// half window.
+// "UDPFS over v2"): the first resume HELLO uses adopted + 1; every
+// resumeStep without an answer the epoch advances by one, never past
+// adopted + resumeMaxAdvance, so a server ahead of the client is overtaken
+// without walking past the 127-epoch half window.
 const (
 	resumeStep       = 3 * time.Second
 	resumeMaxAdvance = 8
 )
 
-// handshake repeats HELLO(p, epoch) every HelloInterval until answered,
-// advancing the epoch as above. It returns the answer and its epoch.
-func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, uint8, error) {
+// resumeEpoch is the epoch of a resume HELLO elapsed into an unanswered
+// resume from the adopted epoch.
+func resumeEpoch(adopted uint8, elapsed time.Duration) uint8 {
+	steps := int(elapsed / resumeStep)
+	if steps > resumeMaxAdvance-1 {
+		steps = resumeMaxAdvance - 1
+	}
+	return adopted + 1 + uint8(steps)
+}
+
+// handshake runs a resume HELLO exchange from the adopted epoch: HELLO(p,
+// resumeEpoch) every HelloInterval until answered. It returns the answer
+// and its epoch.
+func (c *Client) handshake(p int, adopted uint8) (udprdma2.Hello, uint8, error) {
 	c.helloMu.Lock()
 	defer c.helloMu.Unlock()
+	return c.exchangeLocked(p, adopted, true)
+}
+
+// exchangeLocked repeats HELLO(p, adopted + 1) every HelloInterval until
+// that epoch is answered; with advance, the epoch follows resumeEpoch.
+// c.helloMu held.
+func (c *Client) exchangeLocked(p int, adopted uint8, advance bool) (udprdma2.Hello, uint8, error) {
 	c.drainAcks()
-	base, start := epoch, time.Now()
+	start := time.Now()
+	epoch := adopted + 1
 	b := c.hello(p, epoch)
 	tick := time.NewTicker(c.opts.HelloInterval)
 	defer tick.Stop()
@@ -394,8 +421,8 @@ func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, uint8, error) {
 				return a.h, epoch, nil
 			}
 		case <-tick.C:
-			if step := uint8(time.Since(start) / resumeStep); step > epoch-base && epoch-base < resumeMaxAdvance {
-				epoch++
+			if e := resumeEpoch(adopted, time.Since(start)); advance && e != epoch {
+				epoch = e
 				b = c.hello(p, epoch)
 			}
 			c.sendHello(b)
@@ -416,10 +443,9 @@ func (c *Client) Resume() error {
 	c.resumeMu.Lock()
 	defer c.resumeMu.Unlock()
 	c.mu.Lock()
-	c.epoch++
-	epoch, payload := c.epoch, c.payload
+	adopted, payload := c.epoch, c.payload
 	c.mu.Unlock()
-	ack, epoch, err := c.handshake(payload, epoch)
+	ack, epoch, err := c.handshake(payload, adopted)
 	if err != nil {
 		return err
 	}
