@@ -22,16 +22,20 @@ type Config struct {
 	BurstLoss     float64       // per-packet probability of entering the bad state
 	BurstLen      float64       // mean bad-state length in packets
 	Reorder       float64       // probability a packet is delayed past its successor
-	// RateBps is the serialization rate in bits/s; 0 = unlimited. The queue
-	// behind the limiter is unbounded: a sender faster than RateBps sees
-	// ever-growing latency and no drops (no drop-tail until a QueueLen exists).
+	// RateBps is the serialization rate in bits/s; 0 = unlimited.
 	RateBps int64
-	Outages []Outage
-	Seed    int64
+	// QueueLen bounds the packets waiting behind the rate limiter (including
+	// the one being serialized): a packet arriving when QueueLen are queued
+	// is dropped (drop-tail). 0 = unbounded: a sender faster than RateBps
+	// sees ever-growing latency and no drops. Ignored without RateBps.
+	QueueLen int
+	Outages  []Outage
+	Seed     int64
 }
 
-// Stats counts packets handed to Send, dropped, and delivered.
-type Stats struct{ Sent, Dropped, Delivered uint64 }
+// Stats counts packets handed to Send, dropped (for any reason), and
+// delivered. QueueDropped is the subset of Dropped lost to QueueLen.
+type Stats struct{ Sent, Dropped, Delivered, QueueDropped uint64 }
 
 // reorderExtra is the additional delay given to a reordered packet, on top of
 // Jitter, so that it lands behind packets sent shortly after it.
@@ -71,9 +75,10 @@ type Link struct {
 
 	mu       sync.Mutex
 	rng      *rand.Rand
-	bad      bool      // Gilbert-Elliott state
-	nextFree time.Time // when the rate limiter is next idle
-	lastDue  time.Time // due time of the last non-reordered packet (FIFO clamp)
+	bad      bool        // Gilbert-Elliott state
+	nextFree time.Time   // when the rate limiter is next idle
+	lastDue  time.Time   // due time of the last non-reordered packet (FIFO clamp)
+	departs  []time.Time // serialization end times of queued packets (QueueLen only)
 	seq      uint64
 	q        itemHeap
 	stats    Stats
@@ -145,15 +150,28 @@ func (l *Link) Send(b []byte) {
 	}
 
 	// Serialization: packets queue behind each other at RateBps.
-	// A QueueLen drop-tail check belongs here, before nextFree is updated
-	// (queue depth is (nextFree-now)*RateBps/8 bytes).
 	depart := now
 	if l.cfg.RateBps > 0 {
+		if l.cfg.QueueLen > 0 {
+			i := 0
+			for i < len(l.departs) && !l.departs[i].After(now) {
+				i++
+			}
+			l.departs = l.departs[i:]
+			if len(l.departs) >= l.cfg.QueueLen {
+				l.stats.Dropped++
+				l.stats.QueueDropped++
+				return
+			}
+		}
 		if l.nextFree.After(depart) {
 			depart = l.nextFree
 		}
 		depart = depart.Add(time.Duration(int64(len(b)) * 8 * int64(time.Second) / l.cfg.RateBps))
 		l.nextFree = depart
+		if l.cfg.QueueLen > 0 {
+			l.departs = append(l.departs, depart)
+		}
 	}
 	delay := l.cfg.Delay + time.Duration(uJit*float64(l.cfg.Jitter))
 	due := depart.Add(delay)

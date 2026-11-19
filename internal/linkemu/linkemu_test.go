@@ -303,3 +303,44 @@ func TestJitterKeepsFIFO(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueLenDropTail(t *testing.T) {
+	// 1000-byte packets at 8 Mbit/s serialize in 1 ms each. A burst of 100
+	// with QueueLen 10 keeps the first 10 and drops the rest; after the
+	// queue drains, packets are accepted again.
+	c := &collector{}
+	l := New(Config{RateBps: 8e6, QueueLen: 10, Seed: 1}, c.deliver)
+	defer l.Close()
+	for i := 0; i < 100; i++ {
+		l.Send(pkt(i, 1000))
+	}
+	s := waitSettled(t, l, 5*time.Second)
+	if s.Delivered != 10 || s.Dropped != 90 || s.QueueDropped != 90 {
+		t.Fatalf("burst: %+v, want 10 delivered, 90 queue drops", s)
+	}
+	c.mu.Lock()
+	for i, idx := range c.idx {
+		if idx != i {
+			t.Fatalf("delivered %v, want the first 10 in order", c.idx)
+		}
+	}
+	c.mu.Unlock()
+	// Paced at the link rate: nothing dropped.
+	for i := 0; i < 50; i++ {
+		l.Send(pkt(100+i, 1000))
+		time.Sleep(1100 * time.Microsecond)
+	}
+	s = waitSettled(t, l, 5*time.Second)
+	if s.QueueDropped != 90 || s.Delivered != 60 {
+		t.Fatalf("paced: %+v, want no new drops", s)
+	}
+	// QueueLen without RateBps is ignored (no queue forms).
+	l2 := New(Config{QueueLen: 1, Seed: 1}, func([]byte) {})
+	defer l2.Close()
+	for i := 0; i < 100; i++ {
+		l2.Send(pkt(i, 1000))
+	}
+	if s := waitSettled(t, l2, 5*time.Second); s.Dropped != 0 {
+		t.Fatalf("no rate limit: %+v", s)
+	}
+}
