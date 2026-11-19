@@ -31,7 +31,9 @@ func main() {
 	}
 	// A fresh random session id per run (wire spec: random per boot). A
 	// fixed id would take over another client's session and handles.
-	c, err := udpfs2client.Dial(*server, udpfs2client.NewSessionID(), udpfs2client.Options{})
+	sid := udpfs2client.NewSessionID()
+	fmt.Printf("session_id %08x\n", sid)
+	c, err := udpfs2client.Dial(*server, sid, udpfs2client.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}
