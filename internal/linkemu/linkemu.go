@@ -22,9 +22,12 @@ type Config struct {
 	BurstLoss     float64       // per-packet probability of entering the bad state
 	BurstLen      float64       // mean bad-state length in packets
 	Reorder       float64       // probability a packet is delayed past its successor
-	RateBps       int64         // serialization rate in bits/s; 0 = unlimited
-	Outages       []Outage
-	Seed          int64
+	// RateBps is the serialization rate in bits/s; 0 = unlimited. The queue
+	// behind the limiter is unbounded: a sender faster than RateBps sees
+	// ever-growing latency and no drops (no drop-tail until a QueueLen exists).
+	RateBps int64
+	Outages []Outage
+	Seed    int64
 }
 
 // Stats counts packets handed to Send, dropped, and delivered.
@@ -70,6 +73,7 @@ type Link struct {
 	rng      *rand.Rand
 	bad      bool      // Gilbert-Elliott state
 	nextFree time.Time // when the rate limiter is next idle
+	lastDue  time.Time // due time of the last non-reordered packet (FIFO clamp)
 	seq      uint64
 	q        itemHeap
 	stats    Stats
@@ -141,6 +145,8 @@ func (l *Link) Send(b []byte) {
 	}
 
 	// Serialization: packets queue behind each other at RateBps.
+	// A QueueLen drop-tail check belongs here, before nextFree is updated
+	// (queue depth is (nextFree-now)*RateBps/8 bytes).
 	depart := now
 	if l.cfg.RateBps > 0 {
 		if l.nextFree.After(depart) {
@@ -150,11 +156,19 @@ func (l *Link) Send(b []byte) {
 		l.nextFree = depart
 	}
 	delay := l.cfg.Delay + time.Duration(uJit*float64(l.cfg.Jitter))
+	due := depart.Add(delay)
 	if uRe < l.cfg.Reorder {
-		delay += l.cfg.Jitter + reorderExtra
+		// Reordered: extra delay, and it does not move the FIFO baseline.
+		due = due.Add(l.cfg.Jitter + reorderExtra)
+	} else {
+		// Jitter alone must not reorder: clamp to the previous FIFO packet.
+		if due.Before(l.lastDue) {
+			due = l.lastDue
+		}
+		l.lastDue = due
 	}
 	l.seq++
-	heap.Push(&l.q, item{due: depart.Add(delay), seq: l.seq, data: append([]byte(nil), b...)})
+	heap.Push(&l.q, item{due: due, seq: l.seq, data: append([]byte(nil), b...)})
 	select {
 	case l.wake <- struct{}{}:
 	default:

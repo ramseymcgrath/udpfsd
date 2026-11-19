@@ -283,3 +283,23 @@ func TestCloseStopsDelivery(t *testing.T) {
 	}
 	l.Send(pkt(1, 8)) // must not panic or block
 }
+
+func TestJitterKeepsFIFO(t *testing.T) {
+	c := &collector{}
+	l := New(Config{Delay: 10 * time.Millisecond, Jitter: 20 * time.Millisecond, Seed: 5}, c.deliver)
+	defer l.Close()
+	const n = 500
+	for i := 0; i < n; i++ {
+		l.Send(pkt(i, 16))
+	}
+	if s := waitSettled(t, l, 5*time.Second); s.Delivered != n {
+		t.Fatalf("delivered %d", s.Delivered)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, i := range c.idx {
+		if i != k {
+			t.Fatalf("position %d got packet %d: jitter reordered without Reorder", k, i)
+		}
+	}
+}
