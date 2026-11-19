@@ -15,6 +15,9 @@
 //	                   drop everything for <ms> (default both directions;
 //	                   down = server -> client only)
 //	drophelloack <n>   drop the next n HELLO_ACKs (server -> client)
+//	drophelloackfor <ms>
+//	                   drop every HELLO_ACK for <ms>, counted from the
+//	                   first HELLO_ACK after this command
 //	stats              reply with link counters
 package main
 
@@ -64,7 +67,8 @@ func main() {
 	var client atomic.Pointer[net.UDPAddr]
 	var holeUp, holeDown atomic.Int64 // blackhole deadlines (UnixNano) per direction
 	var oversize, holed, ackDropped atomic.Uint64
-	var dropAcks atomic.Int64 // HELLO_ACKs still to drop
+	var dropAcks atomic.Int64             // HELLO_ACKs still to drop
+	var dropForMs, dropUntil atomic.Int64 // armed window length; window end (UnixNano)
 	blocked := func(n int, hole *atomic.Int64) bool {
 		if time.Now().UnixNano() < hole.Load() {
 			holed.Add(1)
@@ -131,10 +135,17 @@ func main() {
 				continue
 			}
 			// Base header: low 4 bits of the first byte are the type (1 = HELLO_ACK).
-			if n >= 2 && buf[0]&0xF == 1 && dropAcks.Load() > 0 && dropAcks.Add(-1) >= 0 {
-				ackDropped.Add(1)
-				log.Printf("linkproxy: dropped a HELLO_ACK")
-				continue
+			if n >= 2 && buf[0]&0xF == 1 {
+				now := time.Now().UnixNano()
+				if ms := dropForMs.Swap(0); ms > 0 {
+					dropUntil.Store(now + ms*int64(time.Millisecond))
+					log.Printf("linkproxy: HELLO_ACK drop window of %d ms starts", ms)
+				}
+				if now < dropUntil.Load() || (dropAcks.Load() > 0 && dropAcks.Add(-1) >= 0) {
+					ackDropped.Add(1)
+					log.Printf("linkproxy: dropped a HELLO_ACK")
+					continue
+				}
 			}
 			downlink.Send(append([]byte{tag}, buf[:n]...))
 		}
@@ -177,6 +188,12 @@ func main() {
 					if k, err := strconv.Atoi(f[1]); err == nil {
 						dropAcks.Store(int64(k))
 						log.Printf("linkproxy: dropping the next %d HELLO_ACK(s)", k)
+						reply = "ok"
+					}
+				case len(f) == 2 && f[0] == "drophelloackfor":
+					if ms, err := strconv.Atoi(f[1]); err == nil {
+						dropForMs.Store(int64(ms))
+						log.Printf("linkproxy: dropping HELLO_ACKs for %d ms from the next one", ms)
 						reply = "ok"
 					}
 				case len(f) == 1 && f[0] == "stats":

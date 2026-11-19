@@ -545,8 +545,9 @@ func TestHelloProbe(t *testing.T) {
 		t.Fatalf("HELLO_ACK not padded to the probe: %d bytes", lastLen)
 	}
 	h = hello(1152, 1144, 2)
-	if h == nil || h.MaxPayload != 1152 || h.Flags&1 != 1 {
-		t.Fatalf("1152 probe on existing session: %+v", h)
+	if h == nil || h.MaxPayload != 1152 || h.Flags&1 != 0 {
+		// R21: the session has run no request yet, so it is fresh: resumed = 0.
+		t.Fatalf("1152 probe on fresh existing session: %+v", h)
 	}
 	if h := hello(1152, 1144, 2); h == nil || h.Epoch != 2 {
 		t.Fatal("repeated HELLO not re-acknowledged")
@@ -642,6 +643,10 @@ func TestHelloDuplicateEchoesResumed(t *testing.T) {
 	if h := hello(a.srv, 5); resumed(h) {
 		t.Fatal("duplicate of the creating HELLO: resumed set")
 	}
+	// The session runs a request (leaves R21's fresh state).
+	a.srv.mu.Lock()
+	a.srv.peers[0x5EED].ran.Store(true)
+	a.srv.mu.Unlock()
 	if h := hello(a.srv, 6); !resumed(h) {
 		t.Fatal("resume of a live session: resumed not set")
 	}
@@ -659,7 +664,83 @@ func TestHelloDuplicateEchoesResumed(t *testing.T) {
 			t.Fatalf("duplicate %d of the HELLO that recreated the session: resumed set", i+1)
 		}
 	}
-	if h := hello(b.srv, 8); !resumed(h) {
-		t.Fatal("next epoch on the recreated session: resumed not set")
+	// R21: still fresh (no request ran), so even the next epoch says 0.
+	if h := hello(b.srv, 8); resumed(h) {
+		t.Fatal("next epoch on the fresh recreated session: resumed set")
+	}
+}
+
+// R21: a session that has executed no request since it was created is
+// fresh; every HELLO to it is answered resumed = 0, whatever the epoch delta.
+// Scenario: the server restarts; the client's resume HELLO (epoch E)
+// recreates the session but every answer is lost for a whole 3 s step; the
+// client advances to E+1, which resets the (fresh) session: still 0.
+func TestFreshSessionNeverResumed(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	send := func(srv *Server, epoch uint8) {
+		b := udprdma2.MarshalHello(udprdma2.Hello{ServiceID: udprdma2.ServiceID, Version: udprdma2.Version,
+			SessionID: 0xF4E5, MaxPayload: 1280, Epoch: epoch, PadLen: 1272})
+		conn.WriteToUDP(b, srv.DiscoveryAddr())
+	}
+	recv := func() *udprdma2.Hello {
+		conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 2048)
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("no HELLO_ACK: %v", err)
+		}
+		_, _, v, err := udprdma2.Parse(buf[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := v.(udprdma2.Hello)
+		return &h
+	}
+	b := newEnv(t, Config{}) // the restarted server
+	// Epoch E: recreates the session; ten copies, every answer "lost".
+	for i := 0; i < 10; i++ {
+		send(b.srv, 40)
+		recv()
+	}
+	// The 3 s step advances the epoch: E+1 resets the session.
+	for i := 0; i < 3; i++ {
+		send(b.srv, 41)
+		if h := recv(); h.Epoch != 41 || h.Flags&1 != 0 {
+			t.Fatalf("HELLO %d at E+1 on a fresh session: %+v (want resumed = 0)", i, h)
+		}
+	}
+	// Up to + 8 still fresh.
+	send(b.srv, 48)
+	if h := recv(); h.Flags&1 != 0 {
+		t.Fatalf("E+8 on a fresh session: resumed set")
+	}
+}
+
+// R21 does not affect a real resume: after requests ran, a HELLO with a
+// new epoch is answered resumed = 1 and the handles still work.
+func TestResumeAfterRequestsStillResumed(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(9, 256<<10)
+	e.file(t, "f.bin", data)
+	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1021, udpfs2client.Options{})
+	h, err := c.Open("f.bin", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Read(h, 0, 4096); err != nil || !bytes.Equal(got, data[:4096]) {
+		t.Fatalf("read before resume: %v", err)
+	}
+	if err := c.Resume(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if !c.LastHelloResumed() {
+		t.Fatal("resume after requests: resumed = 0")
+	}
+	if got, err := c.Read(h, 4096, 4096); err != nil || !bytes.Equal(got, data[4096:8192]) {
+		t.Fatalf("read after resume: %v", err)
 	}
 }

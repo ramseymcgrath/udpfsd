@@ -64,6 +64,10 @@ type peer struct {
 	rebinds   atomic.Uint64
 	tagCache  atomic.Pointer[[]string] // metric tags; rebuilt when the peer address changes
 	completed atomic.Uint64            // requests executed (progress marker for stalls)
+	// ran is set when the session starts executing its first request.
+	// Until then the session is "fresh" (R21): it has no handles and
+	// nothing to resume, so every HELLO to it is answered resumed = 0.
+	ran atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -139,7 +143,7 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 		// Retransmission or another probe of the current epoch: re-answer
 		// with the original flag (R20).
 		p.sess.SetMaxPayload(maxPayload)
-		return true, p.resumed
+		return true, p.resumed && p.ran.Load()
 	case d >= 128:
 		return false, false
 	}
@@ -147,10 +151,13 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	p.epoch = epoch
 	p.gen++
 	p.dead = false
-	p.resumed = true
+	// R21: a fresh session (no request executed since it was created, e.g.
+	// one a restarted server created from the client's resume HELLO whose
+	// answers were all lost) answers resumed = 0 whatever the epoch delta.
+	p.resumed = p.ran.Load()
 	p.sess.Reset(epoch)
 	p.srv.stats.resets.Add(1)
-	return true, true
+	return true, p.resumed
 }
 
 func (p *peer) close() {
@@ -261,6 +268,7 @@ func (p *peer) work() {
 		}
 		if r.rep == nil {
 			t0 := time.Now()
+			p.ran.Store(true) // R21: no longer fresh (set before it can open a handle)
 			rep := p.run(r)
 			r.rep = &rep
 			p.completed.Add(1)
