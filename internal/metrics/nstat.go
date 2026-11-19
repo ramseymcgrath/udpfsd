@@ -68,14 +68,17 @@ func ParseNSTAT(line string) (map[string]float64, bool) {
 const (
 	maxSessionKeys = 64
 	minNSTATGap    = 100 * time.Millisecond
-	maxSessions    = 1024 // limiter-state entries kept before it is reset
+	maxSessions    = 1024 // limiter-state entries kept; the stalest is evicted past it
+
+	maxGaugesPerDatagram = 64 // bounds sink writes per datagram; excess counted
 )
 
 // NSTATStats counts datagrams and keys the listener dropped.
 type NSTATStats struct {
-	RateLimited  uint64 // datagrams dropped by the per-session rate limit
-	KeysDropped  uint64 // keys dropped by the per-session distinct-key cap
-	Unterminated uint64 // trailing lines discarded for lacking '\n'
+	RateLimited   uint64 // datagrams dropped by the per-session rate limit
+	KeysDropped   uint64 // keys dropped by the per-session distinct-key cap
+	Unterminated  uint64 // trailing NSTAT lines discarded for lacking '\n'
+	GaugesDropped uint64 // gauges beyond the per-datagram cap
 }
 
 type sessState struct {
@@ -107,6 +110,8 @@ func (l *NSTATListener) drop(reason string, n uint64) {
 	switch reason {
 	case "rate":
 		l.stats.RateLimited += n
+	case "gauges":
+		l.stats.GaugesDropped += n
 	case "keys":
 		l.stats.KeysDropped += n
 	default:
@@ -120,11 +125,18 @@ func (l *NSTATListener) drop(reason string, n uint64) {
 func (l *NSTATListener) admit(sess string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.sessions) >= maxSessions {
-		l.sessions = map[string]*sessState{}
-	}
 	st := l.sessions[sess]
 	if st == nil {
+		if len(l.sessions) >= maxSessions { // evict the stalest, not everyone
+			var old string
+			var oldT time.Time
+			for k, v := range l.sessions {
+				if old == "" || v.last.Before(oldT) {
+					old, oldT = k, v.last
+				}
+			}
+			delete(l.sessions, old)
+		}
 		st = &sessState{keys: map[string]struct{}{}}
 		l.sessions[sess] = st
 	}
@@ -182,33 +194,51 @@ func ListenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), 
 			if !ok {
 				continue
 			}
+			// Parse before touching the limiter or the drop counters:
+			// udptty also broadcasts the IOP's other printf output here.
+			data := string(buf[:n])
+			tail := ""
+			if k := strings.LastIndexByte(data, '\n'); k < 0 {
+				data, tail = "", data
+			} else {
+				data, tail = data[:k+1], data[k+1:]
+			}
+			var recs []map[string]float64
+			for _, line := range strings.Split(data, "\n") {
+				if m, ok := ParseNSTAT(strings.TrimSuffix(line, "\r")); ok {
+					recs = append(recs, m)
+				}
+			}
+			if strings.Contains(tail, "NSTAT ") {
+				l.drop("unterminated", 1) // truncated or split line (R15)
+			}
+			if len(recs) == 0 {
+				continue
+			}
 			if !l.admit(sess) {
 				l.drop("rate", 1)
 				continue
 			}
-			data := string(buf[:n])
-			if !strings.HasSuffix(data, "\n") {
-				// Discard the unterminated trailing line (R15).
-				k := strings.LastIndexByte(data, '\n')
-				data = data[:k+1]
-				l.drop("unterminated", 1)
-			}
-			var droppedKeys uint64
-			for _, line := range strings.Split(data, "\n") {
-				m, ok := ParseNSTAT(strings.TrimSuffix(line, "\r"))
-				if !ok {
-					continue
-				}
+			var droppedKeys, droppedGauges uint64
+			sent := 0
+			for _, m := range recs {
 				for k, v := range m {
-					if !l.allowKey(sess, k) {
+					switch {
+					case !l.allowKey(sess, k):
 						droppedKeys++
-						continue
+					case sent >= maxGaugesPerDatagram:
+						droppedGauges++
+					default:
+						sent++
+						sink.Gauge("ps2.client."+k, v, "session:"+sess)
 					}
-					sink.Gauge("ps2.client."+k, v, "session:"+sess)
 				}
 			}
 			if droppedKeys > 0 {
 				l.drop("keys", droppedKeys)
+			}
+			if droppedGauges > 0 {
+				l.drop("gauges", droppedGauges)
 			}
 		}
 	}()

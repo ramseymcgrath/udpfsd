@@ -141,7 +141,11 @@ func TestMetricsStallBlackholedClient(t *testing.T) {
 	if n := len(rs.find("c", "udpfsd.stall")); n != 1 {
 		t.Fatalf("stall episodes = %d, want 1", n)
 	}
-	if len(rs.find("c", "udpfsd.retransmits")) == 0 {
-		t.Log("note: no retransmits observed")
+	// The RTO may be long; the server must be retransmitting to the
+	// blackholed client without that counting as progress.
+	rs.waitFor(t, "c", "udpfsd.retransmits")
+	time.Sleep(300 * time.Millisecond)
+	if n := len(rs.find("c", "udpfsd.stall")); n != 1 {
+		t.Fatalf("stall episodes after retransmits = %d, want 1", n)
 	}
 }

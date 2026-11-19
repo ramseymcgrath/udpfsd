@@ -3,6 +3,7 @@ package metrics
 import (
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,6 +248,43 @@ func TestNSTATKeyCap(t *testing.T) {
 		t.Fatalf("forwarded %d", len(got))
 	}
 	if st := l.Stats(); st.KeysDropped != 26 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+func TestNSTATChatterDoesNotCauseDrops(t *testing.T) {
+	r := &rec{}
+	l, c := newTestListener(t, r)
+	c.Write([]byte("NSTAT a=1\n"))
+	waitN(r, 1)
+	time.Sleep(120 * time.Millisecond)
+	for i := 0; i < 5; i++ { // console chatter, one unterminated
+		c.Write([]byte("[iop] hello world\n"))
+		c.Write([]byte("partial printf"))
+	}
+	c.Write([]byte("NSTAT a=2\n"))
+	if got := waitN(r, 2); len(got) != 2 {
+		t.Fatalf("got %v", got)
+	}
+	if st := l.Stats(); st != (NSTATStats{}) {
+		t.Fatalf("chatter counted as drops: %+v", st)
+	}
+}
+
+func TestNSTATGaugeCapPerDatagram(t *testing.T) {
+	r := &rec{}
+	l, c := newTestListener(t, r)
+	line := "NSTAT"
+	for k := 0; k < 32; k++ {
+		line += fmt.Sprintf(" k%d=1", k)
+	}
+	c.Write([]byte(strings.Repeat(line+"\n", 10))) // 320 gauges, 32 distinct keys
+	waitN(r, 64)
+	time.Sleep(150 * time.Millisecond)
+	if n := len(r.get()); n != maxGaugesPerDatagram {
+		t.Fatalf("forwarded %d, want %d", n, maxGaugesPerDatagram)
+	}
+	if st := l.Stats(); st.GaugesDropped != 256 {
 		t.Fatalf("stats %+v", st)
 	}
 }
