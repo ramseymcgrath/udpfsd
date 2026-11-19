@@ -222,3 +222,23 @@ func TestEpochGolden(t *testing.T) {
 		t.Fatalf("parse data epoch: %v %+v", err, v)
 	}
 }
+
+// R9: an ACK's base-header seq carries the triggering DATA seq.
+func TestAckGoldenTriggerSeq(t *testing.T) {
+	a := Ack{Seq: 0xABC, Cum: 0x0102, Rwnd: 0x0304, SackLo: 0x11223344, SackHi: 0x55667788, Epoch: 7}
+	got := MarshalAck(a)
+	want := []byte{
+		0xC3, 0xAB,
+		0x02, 0x01, 0x04, 0x03,
+		0x44, 0x33, 0x22, 0x11,
+		0x88, 0x77, 0x66, 0x55,
+		0x07, 0x00,
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got % x\nwant % x", got, want)
+	}
+	typ, seq, v, err := Parse(got)
+	if err != nil || typ != TypeAck || seq != 0xABC || !reflect.DeepEqual(v, a) {
+		t.Fatalf("parse: %v %d %#x %+v", err, typ, seq, v)
+	}
+}

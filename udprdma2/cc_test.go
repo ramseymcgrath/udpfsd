@@ -142,7 +142,7 @@ func TestThroughputWAN(t *testing.T) {
 	trace(t, p, cc, time.Second)
 	gp := pipeline(t, p, 16<<20, 256<<10, 4, 120*time.Second)
 	logTransfer(t, p, gp)
-	if gp < 1.35e6 && !raceEnabled {
+	if gp < 1.35e6 {
 		t.Fatalf("goodput %.3f MB/s < 1.35 MB/s", gp/1e6)
 	}
 }
@@ -387,5 +387,67 @@ func TestUnpostedDoesNotCollapse(t *testing.T) {
 	}
 	if after > 2*warm {
 		t.Fatalf("2 MiB took %v after the episode vs %v before: congestion window collapsed", after, warm)
+	}
+}
+
+// TestLossBeyondSackWindow (R9): with seq 1 and seq 150 lost and 300
+// packets in flight, cum stays 0 and the SACK bitmap only reaches seq 65.
+// The ACK seq field still tells the sender that 151.. arrived, so 150 is
+// retransmitted at once (no RTO, initial RTO is 1 s), and nothing else is.
+func TestLossBeyondSackWindow(t *testing.T) {
+	var mu sync.Mutex
+	sends := map[uint16]int{}
+	s := NewSession(Config{CC: pacedCC{w: 1024}}, func(b []byte) error {
+		if typ, seq, _, err := Parse(b); err == nil && typ == TypeData {
+			mu.Lock()
+			sends[seq]++
+			mu.Unlock()
+		}
+		return nil
+	})
+	defer s.Close()
+	const n = 300
+	go s.SendMessage(context.Background(), 1, nil, make([]byte, n*defaultMaxPayload))
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		mu.Lock()
+		got := len(sends)
+		mu.Unlock()
+		if got >= n {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d packets sent", got)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	var lo, hi uint32
+	for seq := uint16(2); seq <= n; seq++ {
+		if seq == 150 {
+			continue
+		}
+		if i := seq - 2; i < 63 { // bit i = seq cum+1+i = seq i+1; seq 1 is the hole
+			if i+1 < 32 {
+				lo |= 1 << (i + 1)
+			} else {
+				hi |= 1 << (i + 1 - 32)
+			}
+		}
+		s.OnPacket(MarshalAck(Ack{Seq: seq, Cum: 0, Rwnd: MaxWindow, SackLo: lo, SackHi: hi}))
+	}
+	el := time.Since(start)
+	mu.Lock()
+	defer mu.Unlock()
+	st := s.Stats()
+	if sends[150] != 2 || sends[1] != 2 {
+		t.Fatalf("sends of 150: %d, of 1: %d; want 2 each", sends[150], sends[1])
+	}
+	for seq, c := range sends {
+		if c != 1 && seq != 1 && seq != 150 {
+			t.Fatalf("seq %d sent %d times (spurious)", seq, c)
+		}
+	}
+	if st.Timeouts != 0 || el > 500*time.Millisecond {
+		t.Fatalf("timeouts %d after %v: loss was left to the RTO", st.Timeouts, el)
 	}
 }

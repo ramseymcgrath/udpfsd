@@ -56,7 +56,12 @@ type Data struct {
 	AppHdr, Payload   []byte
 }
 
+// Ack is an ACK packet. Seq goes in the base header (R9): the seq of the
+// DATA packet that triggered this ACK, or for a delayed/timer ACK the
+// highest seq received in the epoch (0 before any DATA). It is not part of
+// the DATA sequence space.
 type Ack struct {
+	Seq            uint16
 	Cum, Rwnd      uint16
 	SackLo, SackHi uint32
 	Epoch          uint8
@@ -115,7 +120,7 @@ func MarshalData(d Data) []byte {
 
 func MarshalAck(a Ack) []byte {
 	b := make([]byte, ackLen)
-	le.PutUint16(b[0:], base(TypeAck, 0))
+	le.PutUint16(b[0:], base(TypeAck, a.Seq))
 	le.PutUint16(b[2:], a.Cum)
 	le.PutUint16(b[4:], a.Rwnd)
 	le.PutUint32(b[6:], a.SackLo)
@@ -176,6 +181,7 @@ func Parse(b []byte) (typ uint8, seq uint16, v any, err error) {
 			return typ, seq, nil, ErrShort
 		}
 		return typ, seq, Ack{
+			Seq:    seq,
 			Cum:    le.Uint16(b[2:]),
 			Rwnd:   le.Uint16(b[4:]),
 			SackLo: le.Uint32(b[6:]),

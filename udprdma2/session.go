@@ -190,6 +190,8 @@ type Session struct {
 	rx       rxSeq
 	unacked  int       // DATA packets received since the last ACK
 	delackAt time.Time // zero = no delayed ACK pending
+	rxHigh   uint16    // highest DATA seq accepted this epoch (delayed-ACK seq field)
+	rxSeen   uint8     // 1 once any DATA was accepted this epoch
 	posts    map[uint32]*rxMsg
 	partial  map[uint32]*rxMsg
 	incoming chan Message
@@ -374,6 +376,7 @@ func (s *Session) resetLocked(err error, epoch uint8) {
 	s.dead = false
 	s.rx = rxSeq{}
 	s.unacked, s.delackAt = 0, time.Time{}
+	s.rxHigh, s.rxSeen = 0, 0
 	s.partial = map[uint32]*rxMsg{}
 	for _, m := range s.posts {
 		m.resetProgress()
@@ -488,7 +491,7 @@ func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) {
 	switch s.rx.check(seq) {
 	case rxDup:
 		s.stats.DupData++
-		s.ackNow(out) // our ACK was probably lost
+		s.ackNow(seq, out) // our ACK was probably lost
 		return
 	case rxOutside:
 		return
@@ -523,6 +526,10 @@ func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) {
 	m.place(d)
 	inOrder := seq == SeqAdd(s.rx.cum, 1)
 	s.rx.mark(seq)
+	if s.rxSeen == 0 || SeqLess(s.rxHigh, seq) {
+		s.rxHigh = seq
+	}
+	s.rxSeen = 1
 	s.unacked++
 
 	if m.complete() {
@@ -544,15 +551,17 @@ func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) {
 	// ACK policy: every ackEvery packets, on FIN, immediately on any gap
 	// (out-of-order arrival or holes still open), else within ackDelay.
 	if s.unacked >= ackEvery || d.Flags&FlagFIN != 0 || !inOrder || s.rx.ooo > 0 {
-		s.ackNow(out)
+		s.ackNow(seq, out)
 	} else if s.delackAt.IsZero() {
 		s.delackAt = now.Add(ackDelay)
 	}
 }
 
-func (s *Session) ackNow(out *[][]byte) {
+// ackNow sends an ACK whose seq field is trig, the DATA packet that
+// triggered it (R9); delayed ACKs pass the highest seq received.
+func (s *Session) ackNow(trig uint16, out *[][]byte) {
 	lo, hi := s.rx.sack()
-	*out = append(*out, MarshalAck(Ack{Cum: s.rx.cum, Rwnd: MaxWindow, SackLo: lo, SackHi: hi, Epoch: s.epoch}))
+	*out = append(*out, MarshalAck(Ack{Seq: trig, Cum: s.rx.cum, Rwnd: MaxWindow, SackLo: lo, SackHi: hi, Epoch: s.epoch}))
 	s.unacked, s.delackAt = 0, time.Time{}
 	s.stats.AcksSent++
 }
@@ -672,7 +681,8 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 	}
 	// Packets past prevCum+64 could not have been reported before: when this
 	// ACK first reports them (cum jumped over a filled hole), they may have
-	// arrived long ago, so they give no RTT sample.
+	// arrived long ago, so they give no RTT sample. The packet named by the
+	// ACK's seq field (R9) just arrived, wherever it is.
 	freshEnd := SeqAdd(prevCum, 65)
 	newly := 0
 	var rtt time.Duration
@@ -685,7 +695,7 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		p.acked = true
 		newly++
 		if !p.retx { // Karn: only never-retransmitted packets give samples
-			if SeqLess(seq, freshEnd) && (p.firstSent.After(newest) || newest.IsZero()) {
+			if (SeqLess(seq, freshEnd) || seq == a.Seq) && (p.firstSent.After(newest) || newest.IsZero()) {
 				newest, rtt = p.firstSent, now.Sub(p.firstSent)
 			}
 			if p.lastSent.After(s.rackSent) {
@@ -697,6 +707,10 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		}
 	}
 	inFlight := func(seq uint16) bool { return int((seq-s.una)&seqMask) < span }
+	// R9: the peer has seen a.Seq, even if it lies beyond cum+64.
+	if inFlight(a.Seq) {
+		ack(a.Seq)
+	}
 
 	// Cumulative part: valid when cum+1 lies in [una, nextSeq].
 	if d := int((a.Cum + 1 - s.una) & seqMask); d <= span {
@@ -743,11 +757,12 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		}
 		ds.OnDelivered(d, len(s.queue) == 0)
 	}
-	s.detectLoss(a.Cum, now, out)
+	s.detectLoss(now, out)
 }
 
-// detectLoss retransmits holes the peer's SACK shows. An unacked packet
-// within the SACK range (up to cum+64) is lost when a packet sent more than
+// detectLoss retransmits holes the peer's ACKs show (SACK bits up to cum+64,
+// plus each ACK's seq field anywhere in the span, R9). An unacked packet is
+// lost when a packet sent more than
 // reoWnd after it has been ACKed (RACK), or, if it was never retransmitted,
 // when at least dupThresh packets above it are SACKed (RFC 6675-style). The
 // packet rule matters at high rates: the 64 packets the SACK can show may
@@ -755,7 +770,7 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 // leave every hole to the RTO. Because a retransmission refreshes lastSent
 // and disables the packet rule, each hole is resent at most once per round
 // trip by SACK; a lost retransmission is found by RACK or the RTO.
-func (s *Session) detectLoss(cum uint16, now time.Time, out *[][]byte) {
+func (s *Session) detectLoss(now time.Time, out *[][]byte) {
 	if s.rackSent.IsZero() || s.span() == 0 {
 		return
 	}
@@ -763,13 +778,10 @@ func (s *Session) detectLoss(cum uint16, now time.Time, out *[][]byte) {
 	if reo < minReoWnd {
 		reo = minReoWnd
 	}
-	limit := int((SeqAdd(cum, 65) - s.una) & seqMask)
-	if limit >= 2048 { // cum is behind una: stale ACK
-		return
-	}
-	if sp := s.span(); limit > sp {
-		limit = sp
-	}
+	// The whole span: with the ACK seq field (R9) packets beyond cum+64 are
+	// individually known to be received, so holes there are found by the
+	// same rules instead of one RTT after cum reaches them.
+	limit := s.span()
 	lost := false
 	sacked := 0
 	for i := limit - 1; i >= 0; i-- {
@@ -830,7 +842,7 @@ func (s *Session) onTimer() {
 	}
 	now := s.now()
 	if !s.delackAt.IsZero() && !now.Before(s.delackAt) {
-		s.ackNow(&out)
+		s.ackNow(s.rxHigh, &out)
 	}
 	if s.busy() && !s.dead {
 		if now.Sub(s.lastProgress) >= s.cfg.DeadPeer {
