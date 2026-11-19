@@ -22,6 +22,9 @@ const (
 
 	DataHdrLen = 14 // base + data header
 	MaxWindow  = 1024
+	// MaxRequestID: request_id is 24 bits; the top byte of the DATA u32 at
+	// offset 2 carries the session epoch.
+	MaxRequestID = 0xFFFFFF
 
 	helloHdrLen = 22 // base + 20
 	ackLen      = 16 // base + 14
@@ -41,12 +44,14 @@ type Hello struct {
 	SessionID          uint32
 	MaxPayload, Flags  uint16
 	ServerWindow       uint16
+	Epoch              uint8 // client-chosen session epoch (byte 16)
 	PadLen             uint32
 }
 
 type Data struct {
 	Seq               uint16
-	RequestID, Offset uint32
+	RequestID, Offset uint32 // RequestID: 24 bits
+	Epoch             uint8
 	HdrWords, Flags   uint8
 	AppHdr, Payload   []byte
 }
@@ -54,6 +59,7 @@ type Data struct {
 type Ack struct {
 	Cum, Rwnd      uint16
 	SackLo, SackHi uint32
+	Epoch          uint8
 }
 
 func base(typ uint8, seq uint16) uint16 { return uint16(typ&0xF) | (seq&seqMask)<<4 }
@@ -72,13 +78,15 @@ func MarshalHello(h Hello) []byte {
 	le.PutUint16(b[10:], h.MaxPayload)
 	le.PutUint16(b[12:], h.Flags)
 	le.PutUint16(b[14:], h.ServerWindow)
-	// b[16:18] reserved
+	b[16] = h.Epoch
+	// b[17] reserved
 	le.PutUint32(b[18:], h.PadLen)
 	return b
 }
 
 // MarshalData encodes d. data_len is len(Payload); hdr_words is derived from
-// len(AppHdr) (HdrWords is ignored). Panics on malformed input.
+// len(AppHdr) (HdrWords is ignored). Panics on malformed input, including a
+// RequestID wider than 24 bits.
 func MarshalData(d Data) []byte {
 	if len(d.AppHdr)%4 != 0 || len(d.AppHdr) > 60 {
 		panic("udprdma2: AppHdr length must be a multiple of 4 and <= 60")
@@ -89,10 +97,13 @@ func MarshalData(d Data) []byte {
 	if len(d.Payload) > 65535 {
 		panic("udprdma2: Payload exceeds 65535 bytes")
 	}
+	if d.RequestID > MaxRequestID {
+		panic("udprdma2: RequestID exceeds 24 bits")
+	}
 	d.HdrWords = uint8(len(d.AppHdr) / 4)
 	b := make([]byte, DataHdrLen+len(d.AppHdr)+len(d.Payload))
 	le.PutUint16(b[0:], base(TypeData, d.Seq))
-	le.PutUint32(b[2:], d.RequestID)
+	le.PutUint32(b[2:], d.RequestID|uint32(d.Epoch)<<24)
 	le.PutUint32(b[6:], d.Offset)
 	le.PutUint16(b[10:], uint16(len(d.Payload)))
 	b[12] = d.HdrWords
@@ -109,6 +120,8 @@ func MarshalAck(a Ack) []byte {
 	le.PutUint16(b[4:], a.Rwnd)
 	le.PutUint32(b[6:], a.SackLo)
 	le.PutUint32(b[10:], a.SackHi)
+	b[14] = a.Epoch
+	// b[15] reserved
 	return b
 }
 
@@ -132,6 +145,7 @@ func Parse(b []byte) (typ uint8, seq uint16, v any, err error) {
 			MaxPayload:   le.Uint16(b[10:]),
 			Flags:        le.Uint16(b[12:]),
 			ServerWindow: le.Uint16(b[14:]),
+			Epoch:        b[16],
 			PadLen:       le.Uint32(b[18:]),
 		}, nil
 	case TypeData:
@@ -140,7 +154,8 @@ func Parse(b []byte) (typ uint8, seq uint16, v any, err error) {
 		}
 		d := Data{
 			Seq:       seq,
-			RequestID: le.Uint32(b[2:]),
+			RequestID: le.Uint32(b[2:]) & MaxRequestID,
+			Epoch:     b[5],
 			Offset:    le.Uint32(b[6:]),
 			HdrWords:  b[12],
 			Flags:     b[13],
@@ -165,6 +180,7 @@ func Parse(b []byte) (typ uint8, seq uint16, v any, err error) {
 			Rwnd:   le.Uint16(b[4:]),
 			SackLo: le.Uint32(b[6:]),
 			SackHi: le.Uint32(b[10:]),
+			Epoch:  b[14],
 		}, nil
 	}
 	return typ, seq, nil, ErrType

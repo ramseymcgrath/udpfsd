@@ -1,14 +1,5 @@
 package udprdma2
 
-import "errors"
-
-// maxIncoming bounds the size of a message assembled for Incoming() (no
-// posted buffer). Packets that would grow a message past it are dropped
-// un-ACKed.
-const maxIncoming = 16 << 20
-
-var errTooLarge = errors.New("udprdma2: incoming message too large")
-
 // rxSeq tracks which sequence numbers of the peer's DATA stream have been
 // received. cum is the highest seq received in order; got[s] is set for
 // seqs received above cum (cleared again as cum passes them).
@@ -91,17 +82,14 @@ func (m *rxMsg) resetProgress() {
 	}
 }
 
-// place copies d's header and data into the message. For an incoming
-// message it returns errTooLarge (packet must be dropped un-ACKed) instead of
-// growing past maxIncoming. A posted buffer that is too small records
+// place copies d's header and data into the message. The caller has
+// already bounded offset+len by MaxMessage, so an incoming buffer grows to
+// at most MaxMessage. A posted buffer that is too small records
 // ErrShortBuffer in the result but still accepts the packet.
-func (m *rxMsg) place(d Data) error {
+func (m *rxMsg) place(d Data) {
 	off, n := int(d.Offset), len(d.Payload)
 	if !m.posted {
 		need := off + n
-		if need > maxIncoming || off < 0 {
-			return errTooLarge
-		}
 		if need > len(m.buf) {
 			if need > cap(m.buf) {
 				c := 2 * cap(m.buf)
@@ -140,7 +128,16 @@ func (m *rxMsg) place(d Data) error {
 		copy(m.buf[off:], d.Payload)
 	}
 	m.got += n
-	return nil
+}
+
+// wouldComplete reports whether placing d (a not-yet-received seq) would
+// complete the message.
+func (m *rxMsg) wouldComplete(d Data) bool {
+	first, end := m.first || d.Flags&FlagFIRST != 0, m.end
+	if d.Flags&FlagFIN != 0 {
+		end = int(d.Offset) + len(d.Payload)
+	}
+	return first && end >= 0 && m.got+len(d.Payload) >= end
 }
 
 func (m *rxMsg) complete() bool { return m.first && m.end >= 0 && m.got >= m.end }

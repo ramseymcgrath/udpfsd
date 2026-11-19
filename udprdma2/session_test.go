@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,8 +228,8 @@ func TestDeadPeer(t *testing.T) {
 	}
 	// HELLO can only succeed once the link is back.
 	time.Sleep(time.Until(start.Add(4*time.Second + 100*time.Millisecond)))
-	p.srv.Reset()
-	p.cli.Reset()
+	p.srv.Reset(1)
+	p.cli.Reset(1)
 	ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	p.reply(t, ctx2, 3, []byte{1, 1, 1, 1}, randBytes(9, 128<<10))
@@ -317,5 +318,189 @@ func TestKarnNoSampleFromRetransmit(t *testing.T) {
 	s.OnPacket(MarshalAck(Ack{Cum: 1, Rwnd: 64}))
 	if st := s.Stats(); st.SRTT != 0 {
 		t.Fatalf("sampled RTT %v from a retransmitted packet", st.SRTT)
+	}
+}
+
+// collector records packets a Session transmits (send may be called from
+// several goroutines).
+type collector struct {
+	mu   sync.Mutex
+	acks int
+}
+
+func (c *collector) send(b []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b[0]&0xF == TypeAck {
+		c.acks++
+	}
+	return nil
+}
+
+func (c *collector) nacks() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.acks
+}
+
+func TestIncomingOversizeOffsetDropped(t *testing.T) {
+	var c collector
+	s := NewSession(Config{DeliverUnposted: true}, c.send)
+	defer s.Close()
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 1, Offset: 16 << 20, Payload: []byte{1, 2, 3, 4}}))
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 2, Offset: MaxMessage - 3, Payload: []byte{1, 2, 3, 4}}))
+	st := s.Stats()
+	if st.DroppedOversize != 2 || c.nacks() != 0 {
+		t.Fatalf("oversize not dropped un-ACKed: %+v acks=%d", st, c.nacks())
+	}
+	// Exactly MaxMessage bytes is fine.
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 3, Offset: MaxMessage - 4, Flags: FlagFIN, Payload: []byte{1, 2, 3, 4}}))
+	if st := s.Stats(); st.DroppedOversize != 2 || c.nacks() != 1 {
+		t.Fatalf("in-range packet rejected: %+v acks=%d", st, c.nacks())
+	}
+	if err := s.SendMessage(context.Background(), 1, nil, make([]byte, MaxMessage+1)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("send oversize: %v", err)
+	}
+}
+
+func TestIncomingPartialCap(t *testing.T) {
+	var c collector
+	s := NewSession(Config{DeliverUnposted: true}, c.send)
+	defer s.Close()
+	for i := 0; i < maxPartial+1; i++ {
+		s.OnPacket(MarshalData(Data{Seq: uint16(1 + i), RequestID: uint32(i), Flags: FlagFIRST, Payload: []byte{1}}))
+	}
+	if st := s.Stats(); st.DroppedPartialCap != 1 {
+		t.Fatalf("partial cap: %+v", st)
+	}
+	// Completing one frees a slot.
+	s.OnPacket(MarshalData(Data{Seq: uint16(maxPartial + 2), RequestID: 0, Offset: 1, Flags: FlagFIN, Payload: []byte{2}}))
+	m := <-s.Incoming()
+	if m.RequestID != 0 || !bytes.Equal(m.Data, []byte{1, 2}) {
+		t.Fatalf("incoming %+v", m)
+	}
+	s.OnPacket(MarshalData(Data{Seq: uint16(maxPartial + 1), RequestID: maxPartial, Flags: FlagFIRST, Payload: []byte{1}}))
+	if st := s.Stats(); st.DroppedPartialCap != 1 {
+		t.Fatalf("slot not freed: %+v", st)
+	}
+}
+
+func TestStaleEpochAfterReset(t *testing.T) {
+	// Server data is rate-limited so old-epoch DATA is still queued on s2c,
+	// and the return delay keeps old-epoch ACKs in flight on c2s, when both
+	// ends Reset to epoch 1 and start a new transfer reusing request_id 5.
+	s2c := linkemu.Config{Delay: 100 * time.Millisecond, RateBps: 2_000_000}
+	c2s := linkemu.Config{Delay: 300 * time.Millisecond}
+	p := newPair(t, c2s, s2c, Config{}, Config{})
+	old := randBytes(40, 256<<10)
+	oldCh := p.cli.PostRecv(5, make([]byte, len(old)), nil)
+	oldErr := make(chan error, 1)
+	go func() { oldErr <- p.srv.SendMessage(context.Background(), 5, nil, old) }()
+	time.Sleep(250 * time.Millisecond)
+	if p.s2c.Stats().Delivered == 0 {
+		t.Fatal("no old data delivered yet; timing off")
+	}
+	p.srv.Reset(1)
+	p.cli.Reset(1)
+	if err := <-oldErr; !errors.Is(err, ErrReset) {
+		t.Fatalf("old send: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p.reply(t, ctx, 5, []byte{1, 2, 3, 4}, randBytes(41, 256<<10))
+	if r := <-oldCh; !errors.Is(r.Err, ErrReplaced) {
+		t.Fatalf("old post: %+v", r)
+	}
+	cs, ss := p.cli.Stats(), p.srv.Stats()
+	t.Logf("stale dropped: client DATA=%d server ACK=%d", cs.StaleEpoch, ss.StaleEpoch)
+	if cs.StaleEpoch == 0 || ss.StaleEpoch == 0 {
+		t.Fatalf("test did not put stale DATA and ACKs in flight: cli=%d srv=%d", cs.StaleEpoch, ss.StaleEpoch)
+	}
+}
+
+func TestIncomingFullDoesNotBlockAcks(t *testing.T) {
+	lc := linkemu.Config{Delay: 5 * time.Millisecond}
+	p := newPair(t, lc, lc, Config{}, Config{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Fill the server's Incoming() without consuming it.
+	const n = incomingQueue + 6
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) { errs <- p.cli.SendMessage(ctx, uint32(1000+i), nil, []byte{byte(i)}) }(i)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(p.srv.Incoming()) < incomingQueue && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(p.srv.Incoming()) < incomingQueue {
+		t.Fatalf("Incoming holds %d", len(p.srv.Incoming()))
+	}
+	// The server must still process ACKs for its own send.
+	p.reply(t, ctx, 1, nil, randBytes(42, 128<<10))
+	if p.srv.Stats().DroppedIncomingFull == 0 {
+		t.Fatal("no packets dropped for a full Incoming")
+	}
+	// Draining lets the rest through via retransmission.
+	seen := map[uint32]bool{}
+	for len(seen) < n {
+		select {
+		case m := <-p.srv.Incoming():
+			seen[m.RequestID] = true
+		case <-ctx.Done():
+			t.Fatalf("only %d of %d messages arrived", len(seen), n)
+		}
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPostRecvReplaced(t *testing.T) {
+	s := NewSession(Config{}, func([]byte) error { return nil })
+	defer s.Close()
+	ch1 := s.PostRecv(1, make([]byte, 4), nil)
+	ch2 := s.PostRecv(1, make([]byte, 4), nil)
+	select {
+	case r := <-ch1:
+		if !errors.Is(r.Err, ErrReplaced) {
+			t.Fatalf("old post got %+v", r)
+		}
+	default:
+		t.Fatal("old post channel orphaned")
+	}
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 1, Flags: FlagFIRST | FlagFIN, Payload: []byte{1, 2, 3, 4}}))
+	if r := <-ch2; r.Err != nil || r.N != 4 {
+		t.Fatalf("new post %+v", r)
+	}
+}
+
+func TestShortBufferN(t *testing.T) {
+	s := NewSession(Config{}, func([]byte) error { return nil })
+	defer s.Close()
+	buf := make([]byte, 100)
+	ch := s.PostRecv(1, buf, nil)
+	data := randBytes(43, 1000)
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 1, Flags: FlagFIRST | FlagFIN, Payload: data}))
+	r := <-ch
+	if !errors.Is(r.Err, ErrShortBuffer) || r.N != 100 || !bytes.Equal(buf, data[:100]) {
+		t.Fatalf("short buffer: %+v", r)
+	}
+}
+
+func TestDoneClosedByClose(t *testing.T) {
+	s := NewSession(Config{}, func([]byte) error { return nil })
+	select {
+	case <-s.Done():
+		t.Fatal("Done closed early")
+	default:
+	}
+	s.Close()
+	select {
+	case <-s.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Done not closed")
 	}
 }

@@ -59,7 +59,7 @@ func TestAckGolden(t *testing.T) {
 }
 
 func TestRoundTrip(t *testing.T) {
-	h := Hello{ServiceID: ServiceID, Version: Version, SessionID: 9, MaxPayload: 1280, Flags: 1, ServerWindow: 512, PadLen: 8}
+	h := Hello{ServiceID: ServiceID, Version: Version, SessionID: 9, MaxPayload: 1280, Flags: 1, ServerWindow: 512, Epoch: 0x42, PadLen: 8}
 	for _, ack := range []bool{false, true} {
 		h.Ack = ack
 		typ, seq, v, err := Parse(MarshalHello(h))
@@ -70,7 +70,7 @@ func TestRoundTrip(t *testing.T) {
 			t.Fatalf("type %d", typ)
 		}
 	}
-	d := Data{Seq: 4095, RequestID: 0xDEADBEEF, Offset: 123456, HdrWords: 1, Flags: FlagFIRST | FlagFIN, AppHdr: []byte{9, 8, 7, 6}, Payload: []byte("hello")}
+	d := Data{Seq: 4095, RequestID: 0xADBEEF, Epoch: 0xDE, Offset: 123456, HdrWords: 1, Flags: FlagFIRST | FlagFIN, AppHdr: []byte{9, 8, 7, 6}, Payload: []byte("hello")}
 	typ, seq, v, err := Parse(MarshalData(d))
 	if err != nil || typ != TypeData || seq != 4095 || !reflect.DeepEqual(v, d) {
 		t.Fatalf("data: %v %v %v %+v", typ, seq, err, v)
@@ -80,7 +80,7 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil || v.(Data).RequestID != 2 || len(v.(Data).Payload) != 0 {
 		t.Fatalf("empty data: %v %+v", err, v)
 	}
-	a := Ack{Cum: 77, Rwnd: 1024, SackLo: 5, SackHi: 6}
+	a := Ack{Cum: 77, Rwnd: 1024, SackLo: 5, SackHi: 6, Epoch: 0x9C}
 	typ, seq, v, err = Parse(MarshalAck(a))
 	if err != nil || typ != TypeAck || seq != 0 || !reflect.DeepEqual(v, a) {
 		t.Fatalf("ack: %v %v %+v", err, seq, v)
@@ -169,6 +169,7 @@ func TestMarshalDataPanics(t *testing.T) {
 		"too long":    {Flags: FlagFIRST, AppHdr: make([]byte, 64)},
 		"no FIRST":    {AppHdr: make([]byte, 4)},
 		"big payload": {Payload: make([]byte, 65536)},
+		"request_id":  {RequestID: 1 << 24},
 	}
 	for name, d := range cases {
 		func() {
@@ -179,5 +180,45 @@ func TestMarshalDataPanics(t *testing.T) {
 			}()
 			MarshalData(d)
 		}()
+	}
+}
+
+func TestEpochGolden(t *testing.T) {
+	h := MarshalHello(Hello{ServiceID: 0xF5F7, Version: 2, SessionID: 0xA1B2C3D4, MaxPayload: 1408, Epoch: 0x7F, PadLen: 4})
+	wantH := []byte{
+		0x00, 0x00,
+		0xF7, 0xF5, 0x02, 0x00, 0xD4, 0xC3, 0xB2, 0xA1, 0x80, 0x05,
+		0x00, 0x00, 0x00, 0x00, 0x7F, 0x00, 0x04, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	if !bytes.Equal(h, wantH) {
+		t.Fatalf("hello got % x\nwant % x", h, wantH)
+	}
+	d := MarshalData(Data{Seq: 0x123, RequestID: 0x0A0B0C, Epoch: 0xE5, Offset: 2816, Flags: FlagFIN, Payload: []byte{0xAA}})
+	wantD := []byte{
+		0x32, 0x12,
+		0x0C, 0x0B, 0x0A, 0xE5,
+		0x00, 0x0B, 0x00, 0x00,
+		0x01, 0x00,
+		0x00, 0x01,
+		0xAA,
+	}
+	if !bytes.Equal(d, wantD) {
+		t.Fatalf("data got % x\nwant % x", d, wantD)
+	}
+	a := MarshalAck(Ack{Cum: 0x0102, Rwnd: 0x0304, SackLo: 0x11223344, SackHi: 0x55667788, Epoch: 0xB7})
+	wantA := []byte{
+		0x03, 0x00,
+		0x02, 0x01, 0x04, 0x03,
+		0x44, 0x33, 0x22, 0x11,
+		0x88, 0x77, 0x66, 0x55,
+		0xB7, 0x00,
+	}
+	if !bytes.Equal(a, wantA) {
+		t.Fatalf("ack got % x\nwant % x", a, wantA)
+	}
+	_, _, v, err := Parse(d)
+	if err != nil || v.(Data).RequestID != 0x0A0B0C || v.(Data).Epoch != 0xE5 {
+		t.Fatalf("parse data epoch: %v %+v", err, v)
 	}
 }

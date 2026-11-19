@@ -32,6 +32,11 @@ const (
 	defaultDeadPeer   = 60 * time.Second
 	defaultWindow     = 64 // packets in flight when Config.CC is nil
 
+	// MaxMessage is the largest message data part (1 MiB + 60 B).
+	MaxMessage    = 1<<20 + 60
+	maxPartial    = 64 // concurrent partially received incoming messages
+	incomingQueue = 64 // Incoming() channel capacity
+
 	ackEvery  = 8                     // ACK after this many unacked DATA packets
 	ackDelay  = 20 * time.Millisecond // max delay of an ACK after the first unacked packet
 	minReoWnd = time.Millisecond      // floor of the RACK reordering window
@@ -43,6 +48,9 @@ var (
 	ErrClosed      = errors.New("udprdma2: session closed")
 	ErrShortBuffer = errors.New("udprdma2: posted buffer too small")
 	ErrBadHeader   = errors.New("udprdma2: app header must be a multiple of 4 bytes, <= 60")
+	ErrTooLarge    = errors.New("udprdma2: message data exceeds MaxMessage")
+	ErrBadRequest  = errors.New("udprdma2: request_id exceeds 24 bits")
+	ErrReplaced    = errors.New("udprdma2: posted buffer replaced by a newer PostRecv")
 )
 
 // CongestionControl decides the sending window and pacing rate. The Session
@@ -70,6 +78,7 @@ type Config struct {
 	// posted buffer: true (server) assembles it and delivers it on
 	// Incoming(); false (client) drops it un-ACKed so the peer retransmits.
 	DeliverUnposted bool
+	Epoch           uint8 // initial session epoch (normally set by Reset on HELLO)
 }
 
 // RecvResult completes a PostRecv: N data bytes and HdrN header bytes were
@@ -89,17 +98,21 @@ type Message struct {
 
 // Stats are cumulative Session counters.
 type Stats struct {
-	DataSent        uint64 // first transmissions
-	Retransmits     uint64
-	Timeouts        uint64 // RTO firings (each may resend several packets)
-	AcksSent        uint64
-	AcksRecv        uint64
-	DupData         uint64 // DATA already received (re-ACKed)
-	DroppedUnposted uint64 // DATA dropped un-ACKed: no posted buffer
-	SendErrors      uint64
-	SRTT            time.Duration
-	RTO             time.Duration
-	MaxRTO          time.Duration // largest RTO armed after a backoff
+	DataSent            uint64 // first transmissions
+	Retransmits         uint64
+	Timeouts            uint64 // RTO firings (each may resend several packets)
+	AcksSent            uint64
+	AcksRecv            uint64
+	DupData             uint64 // DATA already received (re-ACKed)
+	DroppedUnposted     uint64 // DATA dropped un-ACKed: no posted buffer
+	SendErrors          uint64
+	DroppedOversize     uint64 // DATA beyond MaxMessage (un-ACKed)
+	DroppedPartialCap   uint64 // DATA starting a 65th partial incoming message (un-ACKed)
+	DroppedIncomingFull uint64 // DATA completing a message while Incoming() is full (un-ACKed)
+	StaleEpoch          uint64 // DATA/ACK with another epoch (silently dropped)
+	SRTT                time.Duration
+	RTO                 time.Duration
+	MaxRTO              time.Duration // largest RTO armed after a backoff
 }
 
 type txMsg struct {
@@ -133,6 +146,7 @@ type Session struct {
 	timer  *time.Timer
 
 	// transmit side
+	epoch        uint8               // current session epoch (R8)
 	nextSeq, una uint16              // next seq to assign; oldest unacked (== nextSeq when idle)
 	ring         [seqMask + 1]*txPkt // in-flight packets by seq
 	queue        []*txMsg            // messages with packets not yet sequenced
@@ -174,17 +188,23 @@ func NewSession(cfg Config, send func([]byte) error) *Session {
 		now:      cfg.Now,
 		stop:     make(chan struct{}),
 		posts:    map[uint32]*rxMsg{},
-		incoming: make(chan Message, 64),
+		incoming: make(chan Message, incomingQueue),
 	}
-	s.resetLocked(nil)
+	s.resetLocked(nil, cfg.Epoch)
 	s.timer = time.AfterFunc(time.Hour, s.onTimer)
 	s.timer.Stop()
 	return s
 }
 
 // Incoming delivers complete messages for which no buffer was posted (only
-// with Config.DeliverUnposted). OnPacket blocks while the channel is full.
+// with Config.DeliverUnposted). It is never closed: consumers must also
+// select on Done(). While it is full, DATA that would complete another
+// message is dropped un-ACKed (the peer retransmits), so OnPacket and ACK
+// processing never block on a slow consumer.
 func (s *Session) Incoming() <-chan Message { return s.incoming }
+
+// Done is closed by Close. Incoming() consumers select on it to stop.
+func (s *Session) Done() <-chan struct{} { return s.stop }
 
 // Stats returns a snapshot of the counters.
 func (s *Session) Stats() Stats {
@@ -205,8 +225,13 @@ func (s *Session) Stats() Stats {
 // (abandoning sequenced packets would leave a permanent hole). The Session
 // copies data; the caller may reuse it once SendMessage returns.
 func (s *Session) SendMessage(ctx context.Context, requestID uint32, appHdr, data []byte) error {
-	if len(appHdr)%4 != 0 || len(appHdr) > 60 {
+	switch {
+	case len(appHdr)%4 != 0 || len(appHdr) > 60:
 		return ErrBadHeader
+	case requestID > MaxRequestID:
+		return ErrBadRequest
+	case len(data) > MaxMessage:
+		return ErrTooLarge
 	}
 	m := &txMsg{pkts: s.segment(requestID, appHdr, data), done: make(chan error, 1)}
 	m.remaining = len(m.pkts)
@@ -267,7 +292,9 @@ func (s *Session) segment(id uint32, hdr, data []byte) [][]byte {
 // PostRecv posts buffers for the message (normally the reply) carrying
 // requestID. Data lands directly in buf, the app header in appHdr. The
 // channel receives exactly one result. Posting the same requestID again
-// replaces the earlier post (its packets already received are lost). Posts
+// replaces the earlier post: its channel receives ErrReplaced, and any of
+// its packets already received are lost (the message cannot complete; post
+// before sending the request, and once). Posts
 // survive Reset (their progress is cleared) so a resumed request can be
 // re-issued into the same buffer.
 func (s *Session) PostRecv(requestID uint32, buf []byte, appHdr []byte) <-chan RecvResult {
@@ -278,28 +305,38 @@ func (s *Session) PostRecv(requestID uint32, buf []byte, appHdr []byte) <-chan R
 		ch <- RecvResult{Err: ErrClosed}
 		return ch
 	}
+	if requestID > MaxRequestID {
+		ch <- RecvResult{Err: ErrBadRequest}
+		return ch
+	}
+	if old := s.posts[requestID]; old != nil {
+		old.ch <- RecvResult{Err: ErrReplaced}
+	}
 	m := &rxMsg{id: requestID, posted: true, ch: ch, buf: buf, hdr: appHdr}
 	m.resetProgress()
 	s.posts[requestID] = m
 	return ch
 }
 
-// Reset clears sequence state in both directions, as on HELLO. Messages
+// Reset clears sequence state in both directions and adopts epoch, as on
+// HELLO (the client picks the epoch: previous+1 mod 256). DATA and ACKs
+// carrying any other epoch are dropped from then on. Messages
 // being sent fail with ErrReset; partially received incoming messages are
 // discarded; posted buffers are kept with their progress cleared. RTT
 // estimates are kept, backoff is cleared. A dead Session becomes usable.
-func (s *Session) Reset() {
+func (s *Session) Reset(epoch uint8) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
 	}
-	s.resetLocked(ErrReset)
+	s.resetLocked(ErrReset, epoch)
 	s.arm(s.now())
 }
 
-func (s *Session) resetLocked(err error) {
+func (s *Session) resetLocked(err error, epoch uint8) {
 	s.failAll(err)
+	s.epoch = epoch
 	s.nextSeq, s.una = 1, 1
 	s.peerRwnd = MaxWindow
 	s.rto.shift = 0
@@ -361,7 +398,6 @@ func (s *Session) OnPacket(b []byte) {
 		return
 	}
 	var out [][]byte
-	var deliver []Message
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -370,21 +406,22 @@ func (s *Session) OnPacket(b []byte) {
 	now := s.now()
 	switch typ {
 	case TypeData:
-		deliver = s.onData(seq, v.(Data), now, &out)
+		if d := v.(Data); d.Epoch != s.epoch {
+			s.stats.StaleEpoch++
+		} else {
+			s.onData(seq, d, now, &out)
+		}
 	case TypeAck:
-		s.onAck(v.(Ack), now, &out)
+		if a := v.(Ack); a.Epoch != s.epoch {
+			s.stats.StaleEpoch++
+		} else {
+			s.onAck(a, now, &out)
+		}
 	}
 	s.pump(now, &out)
 	s.arm(now)
 	s.mu.Unlock()
 	s.flush(out)
-	for _, m := range deliver {
-		select {
-		case s.incoming <- m:
-		case <-s.stop:
-			return
-		}
-	}
 }
 
 func (s *Session) flush(out [][]byte) {
@@ -399,14 +436,21 @@ func (s *Session) flush(out [][]byte) {
 
 // ---- receive side ----
 
-func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) []Message {
+// onData never blocks: every reason not to accept a packet (no posted
+// buffer on a client, oversize, too many partial messages, Incoming() full)
+// drops it un-ACKed before its seq is marked, so the peer retransmits.
+func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) {
 	switch s.rx.check(seq) {
 	case rxDup:
 		s.stats.DupData++
 		s.ackNow(out) // our ACK was probably lost
-		return nil
+		return
 	case rxOutside:
-		return nil
+		return
+	}
+	if int(d.Offset)+len(d.Payload) > MaxMessage {
+		s.stats.DroppedOversize++
+		return
 	}
 	m := s.posts[d.RequestID]
 	if m == nil {
@@ -416,28 +460,39 @@ func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) []Mes
 				// No buffer yet: leave the seq unreceived so the peer
 				// retransmits it after the buffer is posted.
 				s.stats.DroppedUnposted++
-				return nil
+				return
+			}
+			if len(s.partial) >= maxPartial {
+				s.stats.DroppedPartialCap++
+				return
 			}
 			m = &rxMsg{id: d.RequestID}
 			m.resetProgress()
 			s.partial[d.RequestID] = m
 		}
 	}
-	if m.place(d) != nil {
-		return nil // incoming message too large: drop un-ACKed
+	if !m.posted && m.wouldComplete(d) && len(s.incoming) == cap(s.incoming) {
+		s.stats.DroppedIncomingFull++
+		return
 	}
+	m.place(d)
 	inOrder := seq == SeqAdd(s.rx.cum, 1)
 	s.rx.mark(seq)
 	s.unacked++
 
-	var deliver []Message
 	if m.complete() {
 		if m.posted {
 			delete(s.posts, m.id)
-			m.ch <- RecvResult{N: m.end, HdrN: m.hdrN, Err: m.err}
+			n := m.end
+			if n > len(m.buf) {
+				n = len(m.buf) // ErrShortBuffer already recorded
+			}
+			m.ch <- RecvResult{N: n, HdrN: m.hdrN, Err: m.err}
 		} else {
 			delete(s.partial, m.id)
-			deliver = append(deliver, Message{RequestID: m.id, AppHdr: m.hdr, Data: m.buf[:m.end]})
+			// Cannot block: capacity was checked above, sends only happen
+			// under s.mu, and consumers only free slots.
+			s.incoming <- Message{RequestID: m.id, AppHdr: m.hdr, Data: m.buf[:m.end]}
 		}
 	}
 
@@ -448,12 +503,11 @@ func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) []Mes
 	} else if s.delackAt.IsZero() {
 		s.delackAt = now.Add(ackDelay)
 	}
-	return deliver
 }
 
 func (s *Session) ackNow(out *[][]byte) {
 	lo, hi := s.rx.sack()
-	*out = append(*out, MarshalAck(Ack{Cum: s.rx.cum, Rwnd: MaxWindow, SackLo: lo, SackHi: hi}))
+	*out = append(*out, MarshalAck(Ack{Cum: s.rx.cum, Rwnd: MaxWindow, SackLo: lo, SackHi: hi, Epoch: s.epoch}))
 	s.unacked, s.delackAt = 0, time.Time{}
 	s.stats.AcksSent++
 }
@@ -498,6 +552,7 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 		seq := s.nextSeq
 		s.nextSeq = SeqAdd(seq, 1)
 		le.PutUint16(b, base(TypeData, seq))
+		b[5] = s.epoch // high byte of request_id|epoch: patched here so a Reset between segment and pump cannot leak an old epoch
 		s.ring[seq] = &txPkt{b: b, msg: m, firstSent: now, lastSent: now}
 		*out = append(*out, b)
 		s.stats.DataSent++
