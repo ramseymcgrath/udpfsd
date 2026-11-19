@@ -3,6 +3,7 @@ package udprdma2
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 )
@@ -40,6 +41,15 @@ const (
 	ackEvery  = 8                     // ACK after this many unacked DATA packets
 	ackDelay  = 20 * time.Millisecond // max delay of an ACK after the first unacked packet
 	minReoWnd = time.Millisecond      // floor of the RACK reordering window
+	dupThresh = 3                     // SACKed packets above a never-retransmitted hole that mark it lost
+
+	// Pacer (token bucket at CC.PacingRate): the bucket holds up to
+	// paceBurst of tokens (at least paceMinBurst packets), so timer slack
+	// up to paceBurst costs no rate; a blocked pacer sleeps at least
+	// paceMinSleep, never spins.
+	paceBurst    = 2 * time.Millisecond
+	paceMinBurst = 2
+	paceMinSleep = 200 * time.Microsecond
 )
 
 var (
@@ -60,7 +70,9 @@ var (
 // SACK/RACK loss detection retransmits, and on every retransmission timeout.
 // Window is read before each transmission; the Session clamps it to
 // [1, MaxWindow] and the peer's rwnd. PacingRate (packets/s, 0 = unpaced)
-// is not used yet: Task 5 adds the pacer.
+// drives a token-bucket pacer for new DATA; retransmissions go out at once
+// but draw from the same bucket. Methods are called with the Session lock
+// held and must not call back into the Session.
 type CongestionControl interface {
 	OnAck(acked int, rtt time.Duration)
 	OnLoss()
@@ -68,11 +80,20 @@ type CongestionControl interface {
 	PacingRate() float64
 }
 
+// DeliverySampler is optionally implemented by a CongestionControl that
+// wants a per-ACK estimate of packets that reached the peer (for delivery
+// rate). OnDelivered is called for every ACK of the current epoch while
+// packets are outstanding, including ACKs that acknowledge nothing new;
+// appLimited is set when the Session had no queued data to send.
+type DeliverySampler interface {
+	OnDelivered(n int, appLimited bool)
+}
+
 // Config configures a Session. Zero values select the defaults.
 type Config struct {
 	MaxPayload int               // data bytes per packet incl. app header; default 1408
 	DeadPeer   time.Duration     // no-progress deadline for sends; default 60 s
-	CC         CongestionControl // nil = fixed window of 64 packets
+	CC         CongestionControl // nil = fixed window of 64 packets, unpaced
 	Now        func() time.Time  // clock for timestamps; default time.Now
 	// DeliverUnposted selects what happens to DATA whose request_id has no
 	// posted buffer: true (server) assembles it and delivers it on
@@ -133,14 +154,16 @@ type txPkt struct {
 }
 
 // Session is one end of a v2 connection. All methods are safe for
-// concurrent use. send is called without the Session lock held and must not
-// retain b after returning (linkemu and net.UDPConn both copy).
+// concurrent use. send is called without the Session lock held (but
+// serialized: one call at a time) and must not retain b after returning
+// (linkemu and net.UDPConn both copy).
 type Session struct {
 	cfg  Config
 	send func([]byte) error
 	now  func() time.Time
 
 	mu     sync.Mutex
+	sendMu sync.Mutex // serializes send; taken while holding mu, never the reverse
 	closed bool
 	stop   chan struct{}
 	timer  *time.Timer
@@ -155,7 +178,13 @@ type Session struct {
 	rackSent     time.Time // latest send time of a fresh packet the peer has ACKed
 	lastLoss     time.Time
 	lastProgress time.Time
+	lastAckAt    time.Time // last valid ACK (any content): the peer is alive
+	ackCum       uint16    // highest cum the peer has reported
+	ackHoles     bool      // the last ACK reported holes (non-zero SACK)
 	dead         bool
+	paceTokens   float64   // pacer bucket, packets (may go negative after retransmits)
+	paceLast     time.Time // last refill; zero = bucket not started (full)
+	paceAt       time.Time // pacer wake-up; zero = not blocked on pacing
 
 	// receive side
 	rx       rxSeq
@@ -253,8 +282,7 @@ func (s *Session) SendMessage(ctx context.Context, requestID uint32, appHdr, dat
 	var out [][]byte
 	s.pump(now, &out)
 	s.arm(now)
-	s.mu.Unlock()
-	s.flush(out)
+	s.unlockAndFlush(out)
 
 	select {
 	case err := <-m.done:
@@ -341,6 +369,8 @@ func (s *Session) resetLocked(err error, epoch uint8) {
 	s.peerRwnd = MaxWindow
 	s.rto.shift = 0
 	s.rackSent, s.lastLoss = time.Time{}, time.Time{}
+	s.lastAckAt, s.ackCum, s.ackHoles = time.Time{}, 0, false
+	s.paceLast, s.paceAt = time.Time{}, time.Time{}
 	s.dead = false
 	s.rx = rxSeq{}
 	s.unacked, s.delackAt = 0, time.Time{}
@@ -420,17 +450,32 @@ func (s *Session) OnPacket(b []byte) {
 	}
 	s.pump(now, &out)
 	s.arm(now)
-	s.mu.Unlock()
-	s.flush(out)
+	s.unlockAndFlush(out)
 }
 
-func (s *Session) flush(out [][]byte) {
+// unlockAndFlush releases s.mu and transmits out. sendMu is taken before
+// s.mu is released, so batches from concurrent callers (ACK processing, the
+// pacing/RTO timer, SendMessage) go out in the order they were produced and
+// DATA leaves in sequence order; interleaved batches would look like
+// reordering and trip dupThresh loss detection.
+func (s *Session) unlockAndFlush(out [][]byte) {
+	if len(out) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.sendMu.Lock()
+	s.mu.Unlock()
+	var errs uint64
 	for _, b := range out {
 		if err := s.send(b); err != nil {
-			s.mu.Lock()
-			s.stats.SendErrors++
-			s.mu.Unlock()
+			errs++
 		}
+	}
+	s.sendMu.Unlock()
+	if errs > 0 {
+		s.mu.Lock()
+		s.stats.SendErrors += errs
+		s.mu.Unlock()
 	}
 }
 
@@ -535,12 +580,53 @@ func (s *Session) window() int {
 	return w
 }
 
-// pump sequences and transmits queued packets while the window allows.
+func (s *Session) pacingRate() float64 {
+	if s.cfg.CC == nil {
+		return 0
+	}
+	return s.cfg.CC.PacingRate()
+}
+
+// refill adds tokens for the time since the last refill at rate and caps
+// the bucket. An unpaced or not yet started bucket is full.
+func (s *Session) refill(now time.Time, rate float64) {
+	if rate <= 0 {
+		s.paceLast = time.Time{}
+		return
+	}
+	burst := math.Max(paceMinBurst, rate*paceBurst.Seconds())
+	if s.paceLast.IsZero() {
+		s.paceTokens = burst
+	} else if d := now.Sub(s.paceLast); d > 0 {
+		s.paceTokens += rate * d.Seconds()
+	}
+	if s.paceTokens > burst {
+		s.paceTokens = burst
+	}
+	s.paceLast = now
+}
+
+// pump sequences and transmits queued packets while the window and the
+// pacer allow. When the pacer blocks it sets paceAt for arm.
 func (s *Session) pump(now time.Time, out *[][]byte) {
+	s.paceAt = time.Time{}
 	if s.dead {
 		return
 	}
+	rate := s.pacingRate()
+	s.refill(now, rate)
 	for len(s.queue) > 0 && s.span() < s.window() {
+		if rate > 0 {
+			if s.paceTokens < 1 {
+				wait := time.Duration((1 - s.paceTokens) / rate * float64(time.Second))
+				if wait < paceMinSleep {
+					wait = paceMinSleep
+				}
+				s.paceAt = now.Add(wait)
+				break
+			}
+			s.paceTokens--
+		}
 		m := s.queue[0]
 		b := m.pkts[m.next]
 		m.pkts[m.next] = nil
@@ -562,6 +648,9 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 func (s *Session) retransmit(p *txPkt, now time.Time, out *[][]byte) {
 	p.retx = true
 	p.lastSent = now
+	if !s.paceLast.IsZero() {
+		s.paceTokens--
+	}
 	*out = append(*out, p.b)
 	s.stats.Retransmits++
 }
@@ -569,10 +658,22 @@ func (s *Session) retransmit(p *txPkt, now time.Time, out *[][]byte) {
 func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 	s.stats.AcksRecv++
 	s.peerRwnd = int(a.Rwnd)
+	s.lastAckAt = now
+	prevCum := s.ackCum
+	if SeqLess(s.ackCum, a.Cum) {
+		s.ackCum = a.Cum
+	}
+	holes := a.SackLo|a.SackHi != 0
+	prevHoles := s.ackHoles
+	s.ackHoles = holes
 	span := s.span()
 	if span == 0 {
 		return
 	}
+	// Packets past prevCum+64 could not have been reported before: when this
+	// ACK first reports them (cum jumped over a filled hole), they may have
+	// arrived long ago, so they give no RTT sample.
+	freshEnd := SeqAdd(prevCum, 65)
 	newly := 0
 	var rtt time.Duration
 	var newest time.Time
@@ -584,7 +685,7 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		p.acked = true
 		newly++
 		if !p.retx { // Karn: only never-retransmitted packets give samples
-			if p.firstSent.After(newest) || newest.IsZero() {
+			if SeqLess(seq, freshEnd) && (p.firstSent.After(newest) || newest.IsZero()) {
 				newest, rtt = p.firstSent, now.Sub(p.firstSent)
 			}
 			if p.lastSent.After(s.rackSent) {
@@ -630,13 +731,30 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 			s.cfg.CC.OnAck(newly, rtt)
 		}
 	}
+	if ds, ok := s.cfg.CC.(DeliverySampler); ok {
+		// While the peer has holes it ACKs every arriving DATA packet at
+		// once (wire spec ACK policy), so each such ACK - including the one
+		// that fills the last hole - stands for exactly one arrival; newly
+		// would count packets that arrived long ago but were beyond the
+		// 64-packet SACK range. Without holes, newly is exact.
+		d := newly
+		if holes || prevHoles {
+			d = 1
+		}
+		ds.OnDelivered(d, len(s.queue) == 0)
+	}
 	s.detectLoss(a.Cum, now, out)
 }
 
-// detectLoss retransmits holes the peer's SACK shows (RACK-style): an
-// unacked packet within the SACK range (up to cum+64) is lost when a packet
-// sent more than reoWnd after it has been ACKed. Because a retransmission
-// refreshes lastSent, each hole is resent at most once per round trip.
+// detectLoss retransmits holes the peer's SACK shows. An unacked packet
+// within the SACK range (up to cum+64) is lost when a packet sent more than
+// reoWnd after it has been ACKed (RACK), or, if it was never retransmitted,
+// when at least dupThresh packets above it are SACKed (RFC 6675-style). The
+// packet rule matters at high rates: the 64 packets the SACK can show may
+// all have been sent within reoWnd (SRTT/4) of the hole, so RACK alone would
+// leave every hole to the RTO. Because a retransmission refreshes lastSent
+// and disables the packet rule, each hole is resent at most once per round
+// trip by SACK; a lost retransmission is found by RACK or the RTO.
 func (s *Session) detectLoss(cum uint16, now time.Time, out *[][]byte) {
 	if s.rackSent.IsZero() || s.span() == 0 {
 		return
@@ -653,9 +771,14 @@ func (s *Session) detectLoss(cum uint16, now time.Time, out *[][]byte) {
 		limit = sp
 	}
 	lost := false
-	for i := 0; i < limit; i++ {
+	sacked := 0
+	for i := limit - 1; i >= 0; i-- {
 		p := s.ring[SeqAdd(s.una, i)]
-		if p != nil && !p.acked && s.rackSent.Sub(p.lastSent) > reo {
+		switch {
+		case p == nil:
+		case p.acked:
+			sacked++
+		case (!p.retx && sacked >= dupThresh) || s.rackSent.Sub(p.lastSent) > reo:
 			s.retransmit(p, now, out)
 			lost = true
 		}
@@ -680,6 +803,9 @@ func (s *Session) arm(now time.Time) {
 		}
 	}
 	consider(s.delackAt)
+	if len(s.queue) > 0 {
+		consider(s.paceAt)
+	}
 	if s.busy() && !s.dead {
 		consider(s.lastProgress.Add(s.cfg.DeadPeer))
 		consider(s.rtoDeadline())
@@ -718,34 +844,75 @@ func (s *Session) onTimer() {
 	}
 	s.pump(now, &out)
 	s.arm(now)
-	s.mu.Unlock()
-	s.flush(out)
+	s.unlockAndFlush(out)
+}
+
+// visible is how many packets from una lie inside the range the peer's SACK
+// can report (up to ackCum+64; at least una itself). The peer cannot tell
+// us about packets beyond it: while it keeps ACKing, they are probably
+// received, and become visible (or are cumulatively ACKed) as cum advances.
+func (s *Session) visible() int {
+	v := int((SeqAdd(s.ackCum, 65) - s.una) & seqMask)
+	if v >= 2048 || v < 1 { // ackCum behind una: only una is known to be missing
+		v = 1
+	}
+	return v
 }
 
 // rtoDeadline is when the retransmission timer expires: one RTO after the
 // later of the oldest unacked packet's (re)transmission and the last ACK
 // that acknowledged new data (RFC 6298 5.3: restart the timer on progress).
 // Anchoring on progress keeps a tight RTO from firing while ACKs are still
-// arriving for an ACK-clocked window. Zero when nothing is unacked.
+// arriving for an ACK-clocked window. Packets beyond the SACK-visible range
+// are only resent by the RTO if no ACK at all has arrived since they were
+// sent, and the ACK clock has then been silent for an RTO (an outage): any
+// later ACK says the peer was receiving, so they are almost all there, and
+// resending them on every stall of cum (each lost packet holds cum for at
+// least an RTT) would retransmit most of a large window spuriously. They
+// need no timer otherwise: una is always visible, and once it is repaired
+// cum advances and reveals them. Zero when nothing is unacked.
 func (s *Session) rtoDeadline() time.Time {
-	var oldest time.Time
-	for seq := s.una; seq != s.nextSeq; seq = SeqAdd(seq, 1) {
-		if p := s.ring[seq]; p != nil && !p.acked && (oldest.IsZero() || p.lastSent.Before(oldest)) {
-			oldest = p.lastSent
+	var oldV, oldI time.Time
+	vis := s.visible()
+	i := 0
+	for seq := s.una; seq != s.nextSeq; seq, i = SeqAdd(seq, 1), i+1 {
+		p := s.ring[seq]
+		if p == nil || p.acked {
+			continue
+		}
+		if i < vis {
+			if oldV.IsZero() || p.lastSent.Before(oldV) {
+				oldV = p.lastSent
+			}
+		} else if !s.lastAckAt.After(p.lastSent) && (oldI.IsZero() || p.lastSent.Before(oldI)) {
+			oldI = p.lastSent
 		}
 	}
-	if oldest.IsZero() {
-		return oldest
+	r := s.rto.get()
+	var dl time.Time
+	if !oldV.IsZero() {
+		dl = later(oldV, s.lastProgress).Add(r)
 	}
-	if s.lastProgress.After(oldest) {
-		oldest = s.lastProgress
+	if !oldI.IsZero() {
+		if d := later(later(oldI, s.lastProgress), s.lastAckAt).Add(r); dl.IsZero() || d.Before(dl) {
+			dl = d
+		}
 	}
-	return oldest.Add(s.rto.get())
+	return dl
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // onRTO handles the retransmission timer: back the RTO off once and resend
 // every unacked packet whose own RTO has expired (normally the whole
-// stalled window, which then stays together under backoff).
+// stalled window, which then stays together under backoff), except
+// packets beyond the SACK-visible range that the peer has ACKed past (see
+// rtoDeadline).
 func (s *Session) onRTO(now time.Time, out *[][]byte) {
 	dl := s.rtoDeadline()
 	if dl.IsZero() || now.Before(dl) {
@@ -757,8 +924,12 @@ func (s *Session) onRTO(now time.Time, out *[][]byte) {
 	if g := s.rto.get(); g > s.stats.MaxRTO {
 		s.stats.MaxRTO = g
 	}
-	for seq := s.una; seq != s.nextSeq; seq = SeqAdd(seq, 1) {
-		if p := s.ring[seq]; p != nil && !p.acked && now.Sub(p.lastSent) >= r {
+	vis := s.visible()
+	ackSilent := now.Sub(s.lastAckAt) >= r
+	i := 0
+	for seq := s.una; seq != s.nextSeq; seq, i = SeqAdd(seq, 1), i+1 {
+		if p := s.ring[seq]; p != nil && !p.acked && now.Sub(p.lastSent) >= r &&
+			(i < vis || (ackSilent && !s.lastAckAt.After(p.lastSent))) {
 			s.retransmit(p, now, out)
 		}
 	}
