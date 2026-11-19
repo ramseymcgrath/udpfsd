@@ -479,7 +479,8 @@ func (c *Client) Stats() Stats {
 }
 
 // stallTimeout is Options.StallTimeout, or the wire spec rule
-// min(4 × RTO, 3 s).
+// max(2 s, min(4 × RTO, 3 s)) (R17: the 2 s floor keeps a slow server-side
+// read, e.g. a cold disk or CHD decompress, from looking like a dead link).
 func (c *Client) stallTimeout() time.Duration {
 	if c.opts.StallTimeout > 0 {
 		return c.opts.StallTimeout
@@ -488,7 +489,7 @@ func (c *Client) stallTimeout() time.Duration {
 	if rto <= 0 {
 		rto = time.Second
 	}
-	return min(4*rto, 3*time.Second)
+	return max(2*time.Second, min(4*rto, 3*time.Second))
 }
 
 // supervise resumes the session when outstanding requests stall: no
