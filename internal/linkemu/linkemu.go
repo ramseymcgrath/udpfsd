@@ -193,7 +193,6 @@ func (l *Link) Send(b []byte) {
 	}
 }
 
-// Stats returns a snapshot of the packet counters.
 // SetRate changes RateBps for packets sent from now on (packets already
 // queued keep their departure times), e.g. to model a path slowing down.
 func (l *Link) SetRate(bps int64) {
@@ -202,6 +201,7 @@ func (l *Link) SetRate(bps int64) {
 	l.mu.Unlock()
 }
 
+// Stats returns a snapshot of the packet counters.
 func (l *Link) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()

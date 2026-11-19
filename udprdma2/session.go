@@ -90,6 +90,10 @@ type DeliverySampler interface {
 	// OnLost reports n packets declared lost for the first time (not
 	// repeated losses of a retransmission).
 	OnLost(n int)
+	// OnSent reports n packets transmitted (new or resent).
+	OnSent(n int)
+	// OnIdle reports that nothing is outstanding any more (after an ACK).
+	OnIdle()
 }
 
 // Config configures a Session. Zero values select the defaults.
@@ -155,6 +159,7 @@ type txPkt struct {
 	retx      bool
 	acked     bool
 	queued    bool // declared lost, waiting in rtxq for the pacer
+	queuedAt  time.Time
 }
 
 // Session is one end of a v2 connection. All methods are safe for
@@ -650,9 +655,17 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 			s.rtxq = s.rtxq[1:]
 			continue
 		}
+		// A queued retransmission waits for a token, but never longer than
+		// an RTO: past that it goes out regardless (the bucket goes negative).
 		if rate > 0 && s.paceTokens < 1 {
-			s.paceAt = now.Add(s.paceWait(rate))
-			return
+			if late := p.queuedAt.Add(s.rto.get()); now.Before(late) {
+				at := now.Add(s.paceWait(rate))
+				if late.Before(at) {
+					at = late
+				}
+				s.paceAt = at
+				return
+			}
 		}
 		s.rtxq[0] = nil
 		s.rtxq = s.rtxq[1:]
@@ -681,6 +694,9 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 		s.ring[seq] = &txPkt{b: b, msg: m, firstSent: now, lastSent: now}
 		*out = append(*out, b)
 		s.stats.DataSent++
+		if ds, ok := s.cfg.CC.(DeliverySampler); ok {
+			ds.OnSent(1)
+		}
 	}
 }
 
@@ -696,7 +712,7 @@ func (s *Session) retransmit(p *txPkt, now time.Time, out *[][]byte) {
 	}
 	p.retx = true
 	if s.pacingRate() > 0 {
-		p.queued = true
+		p.queued, p.queuedAt = true, now
 		s.rtxq = append(s.rtxq, p)
 		return
 	}
@@ -711,6 +727,9 @@ func (s *Session) resend(p *txPkt, now time.Time, out *[][]byte) {
 	}
 	*out = append(*out, p.b)
 	s.stats.Retransmits++
+	if ds, ok := s.cfg.CC.(DeliverySampler); ok {
+		ds.OnSent(1)
+	}
 }
 
 func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
@@ -811,6 +830,9 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		ds.OnDelivered(d, len(s.queue) == 0)
 	}
 	s.detectLoss(now, out)
+	if ds, ok := s.cfg.CC.(DeliverySampler); ok && s.span() == 0 {
+		ds.OnIdle()
+	}
 }
 
 // detectLoss retransmits holes the peer's ACKs show (SACK bits up to cum+64,

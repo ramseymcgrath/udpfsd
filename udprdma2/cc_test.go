@@ -262,6 +262,7 @@ func simRoundApp(c *BBRLite, clk *fakeClock, rtt time.Duration, cap int, appLimi
 		if left < 8 {
 			k = left
 		}
+		c.OnSent(k)
 		clk.advance(step)
 		c.OnAck(k, rtt)
 		c.OnDelivered(k, appLimited)
@@ -456,10 +457,12 @@ func TestLossBeyondSackWindow(t *testing.T) {
 	}
 }
 
-// TestBBRLiteBandwidthDrop: the path drops from 1000 to 300 packets/s while
-// the sender is app-limited (its queue empties every round, as with a few
-// outstanding requests). BtlBw must follow within about 12 rounds instead of
-// pacing at the stale rate forever.
+// TestBBRLiteBandwidthDrop: the path drops from 1000 to 300 packets/s
+// while the sender keeps its queue full (no app-limited rounds): full
+// rounds store their real samples, so the old maximum expires within the
+// filter length. (Under R10 app-limited rounds can no longer lower BtlBw;
+// a drop seen only through app-limited rounds is the loss guard's job, see
+// TestBBRLiteLossGuard and TestBandwidthDropEndToEnd.)
 func TestBBRLiteBandwidthDrop(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(1000, 0)}
 	c := newBBRLite(16, 4, MaxWindow, clk.now)
@@ -471,14 +474,80 @@ func TestBBRLiteBandwidthDrop(t *testing.T) {
 		t.Fatalf("bw %.0f before the drop, want ~1000", bw)
 	}
 	for i := 1; i <= 12; i++ {
-		simRoundApp(c, clk, rtt, 30, true)
+		simRound(c, clk, rtt, 30)
 		if _, bw, _ := c.state(); bw < 400 {
 			t.Logf("bw %.0f after %d rounds at 300/s", bw, i)
 			return
 		}
 	}
 	_, bw, _ := c.state()
-	t.Fatalf("bw %.0f after 12 app-limited rounds at 300/s, want < 400", bw)
+	t.Fatalf("bw %.0f after 12 full rounds at 300/s, want < 400", bw)
+}
+
+// TestBBRLiteAppLimitedKeepsBtlBw (R10): a long request/response trickle
+// does not drag BtlBw down to the application's rate.
+func TestBBRLiteAppLimitedKeepsBtlBw(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	c := newBBRLite(16, 4, MaxWindow, clk.now)
+	const rtt = 100 * time.Millisecond
+	for i := 0; i < 25; i++ {
+		simRound(c, clk, rtt, 100)
+	}
+	_, bw0, _ := c.state()
+	for i := 0; i < 30; i++ {
+		simRoundApp(c, clk, rtt, 3, true)
+	}
+	if _, bw, _ := c.state(); bw < bw0*0.9 {
+		t.Fatalf("bw %.0f after 30 app-limited rounds, was %.0f", bw, bw0)
+	}
+}
+
+// TestBBRLiteIdleThenLoss: after 2 s idle, a small burst loses 4 of 24
+// packets. Neither the idle gap (no tiny sample spanning it) nor the losses
+// (the burst offered far less than BtlBw) may collapse BtlBw; pacing stays
+// at least at the floor.
+func TestBBRLiteIdleThenLoss(t *testing.T) {
+	for _, signalIdle := range []bool{true, false} {
+		clk := &fakeClock{t: time.Unix(1000, 0)}
+		c := newBBRLite(16, 4, MaxWindow, clk.now)
+		const rtt = 100 * time.Millisecond
+		for i := 0; i < 25; i++ {
+			simRound(c, clk, rtt, 100)
+		}
+		_, bw0, _ := c.state()
+		if signalIdle {
+			c.OnIdle()
+		}
+		clk.advance(2 * time.Second)
+		c.OnSent(24)
+		c.OnLost(4)
+		for i := 0; i < 4; i++ { // 20 delivered, ACKed as the burst arrives
+			clk.advance(5 * time.Millisecond)
+			c.OnAck(5, rtt)
+			c.OnDelivered(5, true)
+		}
+		clk.advance(rtt) // the 4 retransmissions
+		c.OnSent(4)
+		c.OnAck(4, 0)
+		c.OnDelivered(1, true)
+		_, bw, _ := c.state()
+		if bw < bw0*0.9 {
+			t.Fatalf("idle signalled %v: bw %.0f after idle+loss, was %.0f", signalIdle, bw, bw0)
+		}
+		if r := c.PacingRate(); r < 200 {
+			t.Fatalf("pacing %.0f below the 200/s floor", r)
+		}
+	}
+	// The floor on its own: a model at 50 packets/s, SRTT 40 ms, still
+	// paces at max(16/SRTT, 200) = 400.
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	c := newBBRLite(16, 4, MaxWindow, clk.now)
+	for i := 0; i < 25; i++ {
+		simRound(c, clk, 40*time.Millisecond, 2)
+	}
+	if r := c.PacingRate(); r < 16/0.04*0.99 {
+		t.Fatalf("pacing %.0f, want >= 16/SRTT = 400", r)
+	}
 }
 
 // TestBBRLiteLossGuard: a round losing >10% of its packets caps BtlBw at
@@ -499,6 +568,7 @@ func TestBBRLiteLossGuard(t *testing.T) {
 		t.Fatalf("1%% loss: bw %.0f, was %.0f", bw, bw0)
 	}
 	for i := 0; i < 2; i++ { // the bottleneck now delivers 600/s, losing a third
+		c.OnSent(30)
 		c.OnLost(30)
 		simRound(c, clk, rtt, 60)
 	}
@@ -537,6 +607,8 @@ func (r *recCC) Window() int               { return 1024 }
 func (r *recCC) PacingRate() float64       { return 0 }
 func (r *recCC) OnDelivered(n int, _ bool) { r.delivered = append(r.delivered, n) }
 func (r *recCC) OnLost(n int)              { r.lost += n }
+func (r *recCC) OnSent(int)                {}
+func (r *recCC) OnIdle()                   {}
 
 // sentSeqs runs a Session whose DATA sequence numbers go to a channel.
 func sentSeqs(cc CongestionControl) (*Session, chan uint16) {
@@ -668,5 +740,86 @@ func TestBandwidthDropEndToEnd(t *testing.T) {
 	}
 	if bwAfter > 700 {
 		t.Fatalf("BtlBw %.0f after the drop, want ~528", bwAfter)
+	}
+}
+
+// TestAppLimitedThenBulk (R10): on the WAN profile, a warm sender spends
+// 20 rounds on a 4 KiB request/response trickle; the next 4 MiB bulk read
+// must still reach the WAN goodput target.
+func TestAppLimitedThenBulk(t *testing.T) {
+	lc := linkemu.Config{Delay: 80 * time.Millisecond, Jitter: 20 * time.Millisecond, Loss: 0.01, RateBps: 20e6}
+	c2s, s2c := lc, lc
+	c2s.Seed, s2c.Seed = 61, 62
+	cc := NewBBRLite(16, 4, MaxWindow)
+	p := newPair(t, c2s, s2c, Config{}, Config{CC: cc})
+	pipeline(t, p, 4<<20, 256<<10, 4, 60*time.Second)
+	_, bwWarm, _ := cc.state()
+	pipeline(t, p, 20*4096, 4096, 1, 60*time.Second)
+	_, bwTrickle, _ := cc.state()
+	gp := pipeline(t, p, 4<<20, 256<<10, 4, 60*time.Second)
+	t.Logf("bw warm %.0f, after trickle %.0f pkt/s; bulk goodput %.2f MB/s", bwWarm, bwTrickle, gp/1e6)
+	if gp < 1.35e6 {
+		t.Fatalf("bulk after trickle %.3f MB/s < 1.35 MB/s", gp/1e6)
+	}
+}
+
+// TestIdleThenLossNoCollapse: a warm sender idles 2 s, then sends a 64 KiB
+// reply of which 4 packets are lost (first transmissions only). The reply
+// must complete within 2 RTOs, and BtlBw and pacing must not collapse.
+func TestIdleThenLossNoCollapse(t *testing.T) {
+	lc := linkemu.Config{Delay: 40 * time.Millisecond, RateBps: 20e6}
+	c2sCfg, s2cCfg := lc, lc
+	c2sCfg.Seed, s2cCfg.Seed = 63, 64
+	cc := NewBBRLite(16, 4, MaxWindow)
+	var mu sync.Mutex
+	drop := map[uint16]bool{} // seqs to drop once
+	p := &testPair{}
+	p.c2s = linkemu.New(c2sCfg, func(b []byte) { p.srv.OnPacket(b) })
+	p.s2c = linkemu.New(s2cCfg, func(b []byte) { p.cli.OnPacket(b) })
+	p.cli = NewSession(Config{}, func(b []byte) error { p.c2s.Send(b); return nil })
+	p.srv = NewSession(Config{CC: cc}, func(b []byte) error {
+		if typ, seq, _, err := Parse(b); err == nil && typ == TypeData {
+			mu.Lock()
+			d := drop[seq]
+			delete(drop, seq)
+			mu.Unlock()
+			if d {
+				return nil
+			}
+		}
+		p.s2c.Send(b)
+		return nil
+	})
+	t.Cleanup(func() { p.c2s.Close(); p.s2c.Close(); p.cli.Close(); p.srv.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p.reply(t, ctx, 1, nil, randBytes(1, 1<<20))
+	_, bw0, _ := cc.state()
+	retx0 := p.srv.Stats().Retransmits
+	time.Sleep(2 * time.Second)
+	p.srv.mu.Lock()
+	next := p.srv.nextSeq
+	p.srv.mu.Unlock()
+	mu.Lock()
+	for _, k := range []int{3, 10, 20, 30} {
+		drop[SeqAdd(next, k)] = true
+	}
+	mu.Unlock()
+	rto := p.srv.Stats().RTO
+	start := time.Now()
+	p.reply(t, ctx, 2, nil, randBytes(2, 64<<10))
+	el := time.Since(start)
+	_, bw, _ := cc.state()
+	st := p.srv.Stats()
+	t.Logf("burst in %v (RTO %v); bw %.0f -> %.0f; pacing %.0f; retx %d timeouts %d",
+		el, rto, bw0, bw, cc.PacingRate(), st.Retransmits-retx0, st.Timeouts)
+	if st.Retransmits-retx0 < 4 {
+		t.Fatalf("only %d retransmits: drops not exercised", st.Retransmits-retx0)
+	}
+	if el > 2*rto {
+		t.Fatalf("burst took %v > 2 x RTO (%v)", el, rto)
+	}
+	if bw < bw0/2 || cc.PacingRate() < 200 {
+		t.Fatalf("collapsed: bw %.0f (was %.0f), pacing %.0f", bw, bw0, cc.PacingRate())
 	}
 }
