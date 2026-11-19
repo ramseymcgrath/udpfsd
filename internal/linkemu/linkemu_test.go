@@ -344,3 +344,24 @@ func TestQueueLenDropTail(t *testing.T) {
 		t.Fatalf("no rate limit: %+v", s)
 	}
 }
+
+func TestSetRate(t *testing.T) {
+	c := &collector{}
+	l := New(Config{RateBps: 80e6, Seed: 1}, c.deliver) // 1000-byte packet: 0.1 ms
+	defer l.Close()
+	start := time.Now()
+	for i := 0; i < 10; i++ {
+		l.Send(pkt(i, 1000))
+	}
+	waitSettled(t, l, time.Second)
+	fast := time.Since(start)
+	l.SetRate(8e6) // 1 ms per packet
+	start = time.Now()
+	for i := 0; i < 50; i++ {
+		l.Send(pkt(10+i, 1000))
+	}
+	waitSettled(t, l, 5*time.Second)
+	if slow := time.Since(start); slow < 45*time.Millisecond || fast > 40*time.Millisecond {
+		t.Fatalf("10 packets at 80 Mbit/s took %v, 50 at 8 Mbit/s took %v", fast, slow)
+	}
+}

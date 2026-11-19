@@ -23,6 +23,13 @@ import (
 //   - in startup, a loss while the RTT has risen well above MinRTT (the
 //     queue is full) ends startup at once instead of after three more
 //     overshooting rounds.
+//   - a round losing more than 10% of its packets (first losses, reported
+//     by the Session through DeliverySampler.OnLost) caps BtlBw at that
+//     round's delivery rate (BBRv2-style guard): the path got slower.
+//
+// The BtlBw max filter advances one slot per round whatever the sample, so
+// a stale maximum expires after bbrBwRounds rounds even for a sender that
+// is app-limited every round.
 //
 // Modes: startup (pacing gain 2.885, window += acked per ACK, until BtlBw
 // stops growing 25% per round for 3 rounds), drain (one round at 1/2.885
@@ -52,6 +59,12 @@ const (
 	// delays (delayed ACKs, timer slack), so sub-ms rounds give noisy rate
 	// samples and a sub-ms BDP would starve the window.
 	bbrMinRound = 10 * time.Millisecond
+	// Loss guard: >10% first-time loss in a round (at least bbrLossMin
+	// packets) caps BtlBw at that round's delivery rate (with the
+	// bottleneck overflowing, that is its rate). Random loss of 1-2% never
+	// trips it.
+	bbrLossThresh = 0.10
+	bbrLossMin    = 3
 )
 
 var bbrCycle = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
@@ -76,7 +89,7 @@ type BBRLite struct {
 	roundMinRTT   time.Duration // lowest RTT sample in the current round
 	sampleStart   time.Time
 	sampleAcked   int
-	roundAppLim   bool
+	roundLost     int
 	bw            [bbrBwRounds]float64 // delivery-rate samples, packets/s
 	rounds        int
 	fullBw        float64
@@ -157,8 +170,8 @@ func (c *BBRLite) OnAck(acked int, rtt time.Duration) {
 	if c.mode == bbrStartup {
 		w := c.cwnd + acked
 		if b := c.bdp(); b > 0 {
-			if lim := int(math.Ceil(bbrStartupGain * b)); w > lim && lim >= c.cwnd {
-				w = lim
+			if lim := int(math.Ceil(bbrStartupGain * b)); w > lim {
+				w = max(c.cwnd, lim) // never grow past the cap, never shrink
 			}
 		}
 		c.cwnd = c.clamp(w)
@@ -170,9 +183,16 @@ func (c *BBRLite) OnAck(acked int, rtt time.Duration) {
 // counting newly ACKed packets, which arrive in bursts whenever cum jumps
 // over a filled hole and would overstate the bottleneck rate.
 //
-// appLimited says the sender had nothing queued to send: a round with such
-// ACKs measures the application, not the path, so its sample may raise the
-// estimate but never lower it.
+// Every round takes a slot of the max filter, so a maximum expires after
+// bbrBwRounds rounds even if the sender is always app-limited (appLimited:
+// nothing queued to send). An app-limited sample still bounds the path's
+// rate from below, so it is stored as measured; when the path slows down,
+// pacing at the old rate fills the bottleneck while the sender's own queue
+// stays empty, so such rounds are exactly where the drop shows up.
+//
+// Loss guard (BBRv2-style): a round in which more than bbrLossThresh of the
+// packets were lost for the first time caps every filter slot at the
+// round's delivery rate, and ends startup.
 func (c *BBRLite) OnDelivered(n int, appLimited bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -182,16 +202,22 @@ func (c *BBRLite) OnDelivered(n int, appLimited bool) {
 		return
 	}
 	c.sampleAcked += n
-	c.roundAppLim = c.roundAppLim || appLimited
 	el := now.Sub(c.sampleStart)
 	if c.minRTT == 0 || el < c.round() {
 		return
 	}
-	if bw := float64(c.sampleAcked) / el.Seconds(); !c.roundAppLim || bw > c.btlBw() {
-		c.bw[c.rounds%bbrBwRounds] = bw
-		c.rounds++
+	bw := float64(c.sampleAcked) / el.Seconds()
+	c.bw[c.rounds%bbrBwRounds] = bw
+	c.rounds++
+	if lost := c.roundLost; lost >= bbrLossMin && float64(lost) > bbrLossThresh*float64(lost+c.sampleAcked) {
+		for i := range c.bw {
+			c.bw[i] = math.Min(c.bw[i], bw)
+		}
+		if c.mode == bbrStartup {
+			c.mode = bbrDrain
+		}
 	}
-	c.sampleStart, c.sampleAcked, c.roundAppLim = now, 0, false
+	c.sampleStart, c.sampleAcked, c.roundLost = now, 0, 0
 	c.endRound()
 	c.roundMinRTT = 0
 }
@@ -209,6 +235,13 @@ func (c *BBRLite) endRound() {
 	case bbrProbeBW:
 		c.cycle = (c.cycle + 1) % len(bbrCycle)
 	}
+}
+
+// OnLost (DeliverySampler) counts first-time losses for the loss guard.
+func (c *BBRLite) OnLost(n int) {
+	c.mu.Lock()
+	c.roundLost += n
+	c.mu.Unlock()
 }
 
 func (c *BBRLite) OnLoss() {

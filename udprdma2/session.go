@@ -87,6 +87,9 @@ type CongestionControl interface {
 // appLimited is set when the Session had no queued data to send.
 type DeliverySampler interface {
 	OnDelivered(n int, appLimited bool)
+	// OnLost reports n packets declared lost for the first time (not
+	// repeated losses of a retransmission).
+	OnLost(n int)
 }
 
 // Config configures a Session. Zero values select the defaults.
@@ -151,6 +154,7 @@ type txPkt struct {
 	lastSent  time.Time
 	retx      bool
 	acked     bool
+	queued    bool // declared lost, waiting in rtxq for the pacer
 }
 
 // Session is one end of a v2 connection. All methods are safe for
@@ -185,6 +189,7 @@ type Session struct {
 	paceTokens   float64   // pacer bucket, packets (may go negative after retransmits)
 	paceLast     time.Time // last refill; zero = bucket not started (full)
 	paceAt       time.Time // pacer wake-up; zero = not blocked on pacing
+	rtxq         []*txPkt  // lost packets waiting for the pacer
 
 	// receive side
 	rx       rxSeq
@@ -373,6 +378,10 @@ func (s *Session) resetLocked(err error, epoch uint8) {
 	s.rackSent, s.lastLoss = time.Time{}, time.Time{}
 	s.lastAckAt, s.ackCum, s.ackHoles = time.Time{}, 0, false
 	s.paceLast, s.paceAt = time.Time{}, time.Time{}
+	for _, p := range s.rtxq {
+		p.queued = false
+	}
+	s.rtxq = nil
 	s.dead = false
 	s.rx = rxSeq{}
 	s.unacked, s.delackAt = 0, time.Time{}
@@ -615,6 +624,15 @@ func (s *Session) refill(now time.Time, rate float64) {
 	s.paceLast = now
 }
 
+// paceWait is how long until the bucket holds a token (>= paceMinSleep).
+func (s *Session) paceWait(rate float64) time.Duration {
+	wait := time.Duration((1 - s.paceTokens) / rate * float64(time.Second))
+	if wait < paceMinSleep {
+		wait = paceMinSleep
+	}
+	return wait
+}
+
 // pump sequences and transmits queued packets while the window and the
 // pacer allow. When the pacer blocks it sets paceAt for arm.
 func (s *Session) pump(now time.Time, out *[][]byte) {
@@ -624,14 +642,26 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 	}
 	rate := s.pacingRate()
 	s.refill(now, rate)
+	for len(s.rtxq) > 0 {
+		p := s.rtxq[0]
+		if p.acked { // reported received while waiting
+			p.queued = false
+			s.rtxq[0] = nil
+			s.rtxq = s.rtxq[1:]
+			continue
+		}
+		if rate > 0 && s.paceTokens < 1 {
+			s.paceAt = now.Add(s.paceWait(rate))
+			return
+		}
+		s.rtxq[0] = nil
+		s.rtxq = s.rtxq[1:]
+		s.resend(p, now, out) // draws the token
+	}
 	for len(s.queue) > 0 && s.span() < s.window() {
 		if rate > 0 {
 			if s.paceTokens < 1 {
-				wait := time.Duration((1 - s.paceTokens) / rate * float64(time.Second))
-				if wait < paceMinSleep {
-					wait = paceMinSleep
-				}
-				s.paceAt = now.Add(wait)
+				s.paceAt = now.Add(s.paceWait(rate))
 				break
 			}
 			s.paceTokens--
@@ -654,8 +684,27 @@ func (s *Session) pump(now time.Time, out *[][]byte) {
 	}
 }
 
+// retransmit resends p: at once when unpaced, else via rtxq, which pump
+// drains ahead of new DATA at the pacing rate (a burst of losses resent in
+// one burst would overflow the same bottleneck queue again).
 func (s *Session) retransmit(p *txPkt, now time.Time, out *[][]byte) {
+	if p.queued {
+		return
+	}
+	if ds, ok := s.cfg.CC.(DeliverySampler); ok && !p.retx {
+		ds.OnLost(1) // first loss of this packet only
+	}
 	p.retx = true
+	if s.pacingRate() > 0 {
+		p.queued = true
+		s.rtxq = append(s.rtxq, p)
+		return
+	}
+	s.resend(p, now, out)
+}
+
+func (s *Session) resend(p *txPkt, now time.Time, out *[][]byte) {
+	p.queued = false
 	p.lastSent = now
 	if !s.paceLast.IsZero() {
 		s.paceTokens--
@@ -672,7 +721,9 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 	if SeqLess(s.ackCum, a.Cum) {
 		s.ackCum = a.Cum
 	}
-	holes := a.SackLo|a.SackHi != 0
+	// Holes: SACK bits, or a trigger seq other than cum (64+ consecutive
+	// losses leave the bitmap empty while packets beyond it arrive).
+	holes := a.SackLo|a.SackHi != 0 || a.Seq != a.Cum
 	prevHoles := s.ackHoles
 	s.ackHoles = holes
 	span := s.span()
@@ -707,8 +758,10 @@ func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
 		}
 	}
 	inFlight := func(seq uint16) bool { return int((seq-s.una)&seqMask) < span }
-	// R9: the peer has seen a.Seq, even if it lies beyond cum+64.
-	if inFlight(a.Seq) {
+	// R9: the peer has seen a.Seq, even if it lies beyond cum+64. Trigger
+	// seq 0 is ignored: it also means "no DATA yet", and after a wrap DATA
+	// seq 0 may be in flight unreceived.
+	if a.Seq != 0 && inFlight(a.Seq) {
 		ack(a.Seq)
 	}
 
@@ -790,6 +843,7 @@ func (s *Session) detectLoss(now time.Time, out *[][]byte) {
 		case p == nil:
 		case p.acked:
 			sacked++
+		case p.queued:
 		case (!p.retx && sacked >= dupThresh) || s.rackSent.Sub(p.lastSent) > reo:
 			s.retransmit(p, now, out)
 			lost = true
@@ -815,7 +869,7 @@ func (s *Session) arm(now time.Time) {
 		}
 	}
 	consider(s.delackAt)
-	if len(s.queue) > 0 {
+	if len(s.queue) > 0 || len(s.rtxq) > 0 {
 		consider(s.paceAt)
 	}
 	if s.busy() && !s.dead {
@@ -889,7 +943,7 @@ func (s *Session) rtoDeadline() time.Time {
 	i := 0
 	for seq := s.una; seq != s.nextSeq; seq, i = SeqAdd(seq, 1), i+1 {
 		p := s.ring[seq]
-		if p == nil || p.acked {
+		if p == nil || p.acked || p.queued { // queued: the pacer's timer covers it
 			continue
 		}
 		if i < vis {
@@ -940,7 +994,7 @@ func (s *Session) onRTO(now time.Time, out *[][]byte) {
 	ackSilent := now.Sub(s.lastAckAt) >= r
 	i := 0
 	for seq := s.una; seq != s.nextSeq; seq, i = SeqAdd(seq, 1), i+1 {
-		if p := s.ring[seq]; p != nil && !p.acked && now.Sub(p.lastSent) >= r &&
+		if p := s.ring[seq]; p != nil && !p.acked && !p.queued && now.Sub(p.lastSent) >= r &&
 			(i < vis || (ackSilent && !s.lastAckAt.After(p.lastSent))) {
 			s.retransmit(p, now, out)
 		}

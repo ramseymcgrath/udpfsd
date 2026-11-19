@@ -248,6 +248,10 @@ func (f *fakeClock) advance(d time.Duration) { f.t = f.t.Add(d) }
 // round simulates one RTT in which the bottleneck delivers min(window, cap)
 // packets, ACKed in 8-packet batches.
 func simRound(c *BBRLite, clk *fakeClock, rtt time.Duration, cap int) int {
+	return simRoundApp(c, clk, rtt, cap, false)
+}
+
+func simRoundApp(c *BBRLite, clk *fakeClock, rtt time.Duration, cap int, appLimited bool) int {
 	n := c.Window()
 	if n > cap {
 		n = cap
@@ -260,7 +264,7 @@ func simRound(c *BBRLite, clk *fakeClock, rtt time.Duration, cap int) int {
 		}
 		clk.advance(step)
 		c.OnAck(k, rtt)
-		c.OnDelivered(k, false)
+		c.OnDelivered(k, appLimited)
 	}
 	return n
 }
@@ -449,5 +453,220 @@ func TestLossBeyondSackWindow(t *testing.T) {
 	}
 	if st.Timeouts != 0 || el > 500*time.Millisecond {
 		t.Fatalf("timeouts %d after %v: loss was left to the RTO", st.Timeouts, el)
+	}
+}
+
+// TestBBRLiteBandwidthDrop: the path drops from 1000 to 300 packets/s while
+// the sender is app-limited (its queue empties every round, as with a few
+// outstanding requests). BtlBw must follow within about 12 rounds instead of
+// pacing at the stale rate forever.
+func TestBBRLiteBandwidthDrop(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	c := newBBRLite(16, 4, MaxWindow, clk.now)
+	const rtt = 100 * time.Millisecond
+	for i := 0; i < 25; i++ {
+		simRound(c, clk, rtt, 100)
+	}
+	if _, bw, _ := c.state(); bw < 900 {
+		t.Fatalf("bw %.0f before the drop, want ~1000", bw)
+	}
+	for i := 1; i <= 12; i++ {
+		simRoundApp(c, clk, rtt, 30, true)
+		if _, bw, _ := c.state(); bw < 400 {
+			t.Logf("bw %.0f after %d rounds at 300/s", bw, i)
+			return
+		}
+	}
+	_, bw, _ := c.state()
+	t.Fatalf("bw %.0f after 12 app-limited rounds at 300/s, want < 400", bw)
+}
+
+// TestBBRLiteLossGuard: a round losing >10% of its packets caps BtlBw at
+// that round's delivery rate; 1% loss does not.
+func TestBBRLiteLossGuard(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	c := newBBRLite(16, 4, MaxWindow, clk.now)
+	const rtt = 100 * time.Millisecond
+	for i := 0; i < 25; i++ {
+		simRound(c, clk, rtt, 100)
+	}
+	_, bw0, _ := c.state()
+	for i := 0; i < 20; i++ {
+		c.OnLost(1)
+		simRound(c, clk, rtt, 100)
+	}
+	if _, bw, _ := c.state(); bw < bw0*0.9 {
+		t.Fatalf("1%% loss: bw %.0f, was %.0f", bw, bw0)
+	}
+	for i := 0; i < 2; i++ { // the bottleneck now delivers 600/s, losing a third
+		c.OnLost(30)
+		simRound(c, clk, rtt, 60)
+	}
+	if _, bw, _ := c.state(); bw > 700 {
+		t.Fatalf("after lossy rounds at 600/s: bw %.0f (was %.0f), want ~600", bw, bw0)
+	}
+}
+
+// TestBBRLiteStartupCap: a startup window already above 2.885*BDP stays
+// put instead of growing by every ACK.
+func TestBBRLiteStartupCap(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	c := newBBRLite(400, 4, MaxWindow, clk.now)
+	const rtt = 100 * time.Millisecond
+	simRound(c, clk, rtt, 50) // 500/s: BDP 50, cap 145; BDP unknown yet, so it grows
+	simRound(c, clk, rtt, 50)
+	held := c.cwnd
+	simRound(c, clk, rtt, 50)
+	if m, _, _ := c.state(); m != bbrStartup {
+		t.Fatalf("left startup early (mode %d)", m)
+	}
+	if c.cwnd != held || held > 500 {
+		t.Fatalf("startup window %d -> %d above the cap (145), want it held", held, c.cwnd)
+	}
+}
+
+// recCC records what the Session reports.
+type recCC struct {
+	delivered []int
+	lost      int
+}
+
+func (r *recCC) OnAck(int, time.Duration)  {}
+func (r *recCC) OnLoss()                   {}
+func (r *recCC) Window() int               { return 1024 }
+func (r *recCC) PacingRate() float64       { return 0 }
+func (r *recCC) OnDelivered(n int, _ bool) { r.delivered = append(r.delivered, n) }
+func (r *recCC) OnLost(n int)              { r.lost += n }
+
+// sentSeqs runs a Session whose DATA sequence numbers go to a channel.
+func sentSeqs(cc CongestionControl) (*Session, chan uint16) {
+	ch := make(chan uint16, 1<<14)
+	s := NewSession(Config{CC: cc}, func(b []byte) error {
+		if typ, seq, _, err := Parse(b); err == nil && typ == TypeData {
+			ch <- seq
+		}
+		return nil
+	})
+	return s, ch
+}
+
+func recvN(t *testing.T, ch chan uint16, n int) []uint16 {
+	t.Helper()
+	var got []uint16
+	for len(got) < n {
+		select {
+		case seq := <-ch:
+			got = append(got, seq)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d of %d packets sent", len(got), n)
+		}
+	}
+	return got
+}
+
+// TestDeliveryHolesFromTriggerSeq: after 79 consecutive losses the SACK
+// bitmap is empty while packets beyond it arrive; the trigger seq (not
+// equal to cum) still marks the peer as having holes, so the ACK that
+// finally moves cum over 100 packets counts one arrival, not 100.
+func TestDeliveryHolesFromTriggerSeq(t *testing.T) {
+	cc := &recCC{}
+	s, ch := sentSeqs(cc)
+	defer s.Close()
+	go s.SendMessage(context.Background(), 1, nil, make([]byte, 100*defaultMaxPayload))
+	recvN(t, ch, 100)
+	s.OnPacket(MarshalAck(Ack{Seq: 80, Cum: 0, Rwnd: MaxWindow}))
+	s.OnPacket(MarshalAck(Ack{Seq: 79, Cum: 100, Rwnd: MaxWindow}))
+	if n := len(cc.delivered); n < 2 || cc.delivered[n-1] != 1 {
+		t.Fatalf("delivered samples %v, want the cum jump counted as 1", cc.delivered)
+	}
+}
+
+// TestTriggerSeqZeroAfterWrap: after the 12-bit seq wraps, DATA seq 0 is
+// outstanding and lost; ACKs with trigger seq 0 (also "no DATA yet") must not
+// mark it received. With 1, 2, 3 SACKed above it, it is retransmitted.
+func TestTriggerSeqZeroAfterWrap(t *testing.T) {
+	s, ch := sentSeqs(pacedCC{w: 1024})
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for i := 0; i < 7; i++ {
+			s.SendMessage(ctx, uint32(i+1), nil, make([]byte, 700*defaultMaxPayload))
+		}
+	}()
+	for k := 1; k <= 4095; k++ {
+		seq := recvN(t, ch, 1)[0]
+		if seq != uint16(k) {
+			t.Fatalf("packet %d has seq %d", k, seq)
+		}
+		s.OnPacket(MarshalAck(Ack{Seq: seq, Cum: seq, Rwnd: MaxWindow}))
+	}
+	if seq := recvN(t, ch, 1)[0]; seq != 0 {
+		t.Fatalf("packet 4096 has seq %d, want 0", seq)
+	}
+	var lo uint32
+	for k := 1; k <= 3; k++ {
+		if seq := recvN(t, ch, 1)[0]; seq != uint16(k) {
+			t.Fatalf("seq %d, want %d", seq, k)
+		}
+		lo |= 1 << k // bit i = seq cum+1+i = seq i (cum 4095)
+		s.OnPacket(MarshalAck(Ack{Seq: 0, Cum: 4095, Rwnd: MaxWindow, SackLo: lo}))
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case seq := <-ch:
+			if seq == 0 {
+				return // retransmitted
+			}
+		case <-deadline:
+			t.Fatal("DATA seq 0 was not retransmitted: trigger seq 0 falsely ACKed it")
+		}
+	}
+}
+
+// TestBandwidthDropEndToEnd: the bottleneck drops from 20 to 6 Mbit/s
+// mid-transfer (64-packet drop-tail queue, linkemu.SetRate). The sender
+// must follow it: the transfer completes, and once settled (from 2 s after
+// the drop) loss stays under 5%. The transient (stale BtlBw paced into the
+// slower link until the loss guard trips) is logged.
+func TestBandwidthDropEndToEnd(t *testing.T) {
+	lc := linkemu.Config{Delay: 40 * time.Millisecond, RateBps: 20e6, QueueLen: 64}
+	c2s, s2c := lc, lc
+	c2s.Seed, s2c.Seed = 59, 60
+	cc := NewBBRLite(16, 4, MaxWindow)
+	p := newPair(t, c2s, s2c, Config{}, Config{CC: cc})
+	var atDrop, settled linkemu.Stats
+	var bwBefore float64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(3 * time.Second)
+		atDrop = p.s2c.Stats()
+		_, bwBefore, _ = cc.state()
+		p.s2c.SetRate(6e6)
+		time.Sleep(2 * time.Second)
+		settled = p.s2c.Stats()
+	}()
+	gp := pipeline(t, p, 16<<20, 256<<10, 4, 120*time.Second)
+	<-done
+	end := p.s2c.Stats()
+	_, bwAfter, _ := cc.state()
+	pct := func(a, b linkemu.Stats) (uint64, uint64, float64) {
+		sent, drop := b.Sent-a.Sent, b.Dropped-a.Dropped
+		return sent, drop, float64(drop) / float64(sent)
+	}
+	ts, td, tl := pct(atDrop, settled)
+	ss, sd, sl := pct(settled, end)
+	t.Logf("goodput %.2f MB/s; bw %.0f -> %.0f pkt/s (link 6 Mbit/s ~528); first 2 s after the drop: sent %d dropped %d (%.2f%%); settled: sent %d dropped %d (%.2f%%)",
+		gp/1e6, bwBefore, bwAfter, ts, td, 100*tl, ss, sd, 100*sl)
+	if ss < 1000 {
+		t.Fatalf("only %d packets after settling; transfer too short to judge", ss)
+	}
+	if sl >= 0.05 {
+		t.Fatalf("settled loss after the rate drop %.2f%% >= 5%%", 100*sl)
+	}
+	if bwAfter > 700 {
+		t.Fatalf("BtlBw %.0f after the drop, want ~528", bwAfter)
 	}
 }
