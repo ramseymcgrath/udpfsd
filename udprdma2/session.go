@@ -1,0 +1,714 @@
+package udprdma2
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+// Reliable transport over the v2 wire format: selective repeat with SACK,
+// RACK-style loss detection, and an RFC 6298 RTO.
+//
+// Sequence space. Each direction has one 12-bit DATA sequence stream shared
+// by all messages. HELLO occupies seq 0, so after NewSession or Reset the
+// first DATA packet in each direction is seq 1 and the receiver's cum starts
+// at 0. ACKs carry seq 0 and consume no sequence number.
+//
+// Messages. A message is FIRST (carries the app header) ... FIN. offset is the
+// byte offset of the packet's data within the message's data part. The first
+// packet carries MaxPayload-len(appHdr) data bytes, the others MaxPayload.
+// A reply is a separate message in the other direction with the request's
+// request_id.
+//
+// Receiving. DATA for a request_id with a buffer posted by PostRecv is
+// placed directly into that buffer at its offset. Otherwise, if
+// Config.DeliverUnposted is set (server sessions), it is assembled and
+// delivered on Incoming(); if not (client sessions), it is dropped
+// un-ACKed so the sender retransmits until the buffer is posted.
+
+const (
+	defaultMaxPayload = 1408
+	defaultDeadPeer   = 60 * time.Second
+	defaultWindow     = 64 // packets in flight when Config.CC is nil
+
+	ackEvery  = 8                     // ACK after this many unacked DATA packets
+	ackDelay  = 20 * time.Millisecond // max delay of an ACK after the first unacked packet
+	minReoWnd = time.Millisecond      // floor of the RACK reordering window
+)
+
+var (
+	ErrDeadPeer    = errors.New("udprdma2: dead peer")
+	ErrReset       = errors.New("udprdma2: session reset")
+	ErrClosed      = errors.New("udprdma2: session closed")
+	ErrShortBuffer = errors.New("udprdma2: posted buffer too small")
+	ErrBadHeader   = errors.New("udprdma2: app header must be a multiple of 4 bytes, <= 60")
+)
+
+// CongestionControl decides the sending window and pacing rate. The Session
+// calls OnAck once per ACK that newly acknowledges packets (acked = how
+// many; rtt = a Karn-valid RTT sample from that ACK, or 0 when it only
+// acknowledged retransmitted packets), and OnLoss at most once per SRTT when
+// SACK/RACK loss detection retransmits, and on every retransmission timeout.
+// Window is read before each transmission; the Session clamps it to
+// [1, MaxWindow] and the peer's rwnd. PacingRate (packets/s, 0 = unpaced)
+// is not used yet: Task 5 adds the pacer.
+type CongestionControl interface {
+	OnAck(acked int, rtt time.Duration)
+	OnLoss()
+	Window() int
+	PacingRate() float64
+}
+
+// Config configures a Session. Zero values select the defaults.
+type Config struct {
+	MaxPayload int               // data bytes per packet incl. app header; default 1408
+	DeadPeer   time.Duration     // no-progress deadline for sends; default 60 s
+	CC         CongestionControl // nil = fixed window of 64 packets
+	Now        func() time.Time  // clock for timestamps; default time.Now
+	// DeliverUnposted selects what happens to DATA whose request_id has no
+	// posted buffer: true (server) assembles it and delivers it on
+	// Incoming(); false (client) drops it un-ACKed so the peer retransmits.
+	DeliverUnposted bool
+}
+
+// RecvResult completes a PostRecv: N data bytes and HdrN header bytes were
+// written to the posted buffers.
+type RecvResult struct {
+	N    int
+	HdrN int
+	Err  error
+}
+
+// Message is a complete message received with no posted buffer.
+type Message struct {
+	RequestID uint32
+	AppHdr    []byte
+	Data      []byte
+}
+
+// Stats are cumulative Session counters.
+type Stats struct {
+	DataSent        uint64 // first transmissions
+	Retransmits     uint64
+	Timeouts        uint64 // RTO firings (each may resend several packets)
+	AcksSent        uint64
+	AcksRecv        uint64
+	DupData         uint64 // DATA already received (re-ACKed)
+	DroppedUnposted uint64 // DATA dropped un-ACKed: no posted buffer
+	SendErrors      uint64
+	SRTT            time.Duration
+	RTO             time.Duration
+	MaxRTO          time.Duration // largest RTO armed after a backoff
+}
+
+type txMsg struct {
+	pkts      [][]byte // marshalled packets; seq patched at first send
+	next      int      // next packet to sequence
+	remaining int      // packets not yet ACKed
+	done      chan error
+	finished  bool
+}
+
+type txPkt struct {
+	b         []byte
+	msg       *txMsg
+	firstSent time.Time
+	lastSent  time.Time
+	retx      bool
+	acked     bool
+}
+
+// Session is one end of a v2 connection. All methods are safe for
+// concurrent use. send is called without the Session lock held and must not
+// retain b after returning (linkemu and net.UDPConn both copy).
+type Session struct {
+	cfg  Config
+	send func([]byte) error
+	now  func() time.Time
+
+	mu     sync.Mutex
+	closed bool
+	stop   chan struct{}
+	timer  *time.Timer
+
+	// transmit side
+	nextSeq, una uint16              // next seq to assign; oldest unacked (== nextSeq when idle)
+	ring         [seqMask + 1]*txPkt // in-flight packets by seq
+	queue        []*txMsg            // messages with packets not yet sequenced
+	peerRwnd     int
+	rto          rto
+	rackSent     time.Time // latest send time of a fresh packet the peer has ACKed
+	lastLoss     time.Time
+	lastProgress time.Time
+	dead         bool
+
+	// receive side
+	rx       rxSeq
+	unacked  int       // DATA packets received since the last ACK
+	delackAt time.Time // zero = no delayed ACK pending
+	posts    map[uint32]*rxMsg
+	partial  map[uint32]*rxMsg
+	incoming chan Message
+
+	stats Stats
+}
+
+// NewSession creates a Session that transmits with send.
+func NewSession(cfg Config, send func([]byte) error) *Session {
+	if cfg.MaxPayload <= 0 {
+		cfg.MaxPayload = defaultMaxPayload
+	}
+	if cfg.MaxPayload < 64 {
+		cfg.MaxPayload = 64
+	}
+	if cfg.DeadPeer <= 0 {
+		cfg.DeadPeer = defaultDeadPeer
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	s := &Session{
+		cfg:      cfg,
+		send:     send,
+		now:      cfg.Now,
+		stop:     make(chan struct{}),
+		posts:    map[uint32]*rxMsg{},
+		incoming: make(chan Message, 64),
+	}
+	s.resetLocked(nil)
+	s.timer = time.AfterFunc(time.Hour, s.onTimer)
+	s.timer.Stop()
+	return s
+}
+
+// Incoming delivers complete messages for which no buffer was posted (only
+// with Config.DeliverUnposted). OnPacket blocks while the channel is full.
+func (s *Session) Incoming() <-chan Message { return s.incoming }
+
+// Stats returns a snapshot of the counters.
+func (s *Session) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.stats
+	if s.rto.has {
+		st.SRTT = s.rto.srtt
+	}
+	st.RTO = s.rto.get()
+	return st
+}
+
+// SendMessage sends one message and returns when every packet has been
+// ACKed. It returns ErrDeadPeer when DeadPeer passes with nothing newly
+// ACKed; the Session then refuses sends until Reset. If ctx ends first,
+// SendMessage returns ctx.Err() but the message keeps being transmitted
+// (abandoning sequenced packets would leave a permanent hole). The Session
+// copies data; the caller may reuse it once SendMessage returns.
+func (s *Session) SendMessage(ctx context.Context, requestID uint32, appHdr, data []byte) error {
+	if len(appHdr)%4 != 0 || len(appHdr) > 60 {
+		return ErrBadHeader
+	}
+	m := &txMsg{pkts: s.segment(requestID, appHdr, data), done: make(chan error, 1)}
+	m.remaining = len(m.pkts)
+
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		s.mu.Unlock()
+		return ErrClosed
+	case s.dead:
+		s.mu.Unlock()
+		return ErrDeadPeer
+	}
+	now := s.now()
+	if !s.busy() {
+		s.lastProgress = now
+	}
+	s.queue = append(s.queue, m)
+	var out [][]byte
+	s.pump(now, &out)
+	s.arm(now)
+	s.mu.Unlock()
+	s.flush(out)
+
+	select {
+	case err := <-m.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Session) segment(id uint32, hdr, data []byte) [][]byte {
+	var pkts [][]byte
+	off := 0
+	for first := true; first || off < len(data); first = false {
+		n := s.cfg.MaxPayload
+		if first {
+			n -= len(hdr)
+		}
+		if n > len(data)-off {
+			n = len(data) - off
+		}
+		d := Data{RequestID: id, Offset: uint32(off), Payload: data[off : off+n]}
+		if first {
+			d.Flags |= FlagFIRST
+			d.AppHdr = hdr
+		}
+		if off+n == len(data) {
+			d.Flags |= FlagFIN
+		}
+		pkts = append(pkts, MarshalData(d))
+		off += n
+	}
+	return pkts
+}
+
+// PostRecv posts buffers for the message (normally the reply) carrying
+// requestID. Data lands directly in buf, the app header in appHdr. The
+// channel receives exactly one result. Posting the same requestID again
+// replaces the earlier post (its packets already received are lost). Posts
+// survive Reset (their progress is cleared) so a resumed request can be
+// re-issued into the same buffer.
+func (s *Session) PostRecv(requestID uint32, buf []byte, appHdr []byte) <-chan RecvResult {
+	ch := make(chan RecvResult, 1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		ch <- RecvResult{Err: ErrClosed}
+		return ch
+	}
+	m := &rxMsg{id: requestID, posted: true, ch: ch, buf: buf, hdr: appHdr}
+	m.resetProgress()
+	s.posts[requestID] = m
+	return ch
+}
+
+// Reset clears sequence state in both directions, as on HELLO. Messages
+// being sent fail with ErrReset; partially received incoming messages are
+// discarded; posted buffers are kept with their progress cleared. RTT
+// estimates are kept, backoff is cleared. A dead Session becomes usable.
+func (s *Session) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.resetLocked(ErrReset)
+	s.arm(s.now())
+}
+
+func (s *Session) resetLocked(err error) {
+	s.failAll(err)
+	s.nextSeq, s.una = 1, 1
+	s.peerRwnd = MaxWindow
+	s.rto.shift = 0
+	s.rackSent, s.lastLoss = time.Time{}, time.Time{}
+	s.dead = false
+	s.rx = rxSeq{}
+	s.unacked, s.delackAt = 0, time.Time{}
+	s.partial = map[uint32]*rxMsg{}
+	for _, m := range s.posts {
+		m.resetProgress()
+	}
+}
+
+// Close stops timers and fails pending sends and posts with ErrClosed.
+func (s *Session) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.failAll(ErrClosed)
+	for id, m := range s.posts {
+		m.ch <- RecvResult{Err: ErrClosed}
+		delete(s.posts, id)
+	}
+	s.timer.Stop()
+	close(s.stop)
+}
+
+// failAll completes every queued or in-flight message with err and empties
+// the transmit side (una = nextSeq).
+func (s *Session) failAll(err error) {
+	for seq := s.una; seq != s.nextSeq; seq = SeqAdd(seq, 1) {
+		if p := s.ring[seq]; p != nil {
+			s.finish(p.msg, err)
+			s.ring[seq] = nil
+		}
+	}
+	for _, m := range s.queue {
+		s.finish(m, err)
+	}
+	s.queue = nil
+	s.una = s.nextSeq
+}
+
+func (s *Session) finish(m *txMsg, err error) {
+	if m.finished {
+		return
+	}
+	m.finished = true
+	m.done <- err
+}
+
+// OnPacket processes one received v2 DATA or ACK packet. Others are ignored.
+func (s *Session) OnPacket(b []byte) {
+	typ, seq, v, err := Parse(b)
+	if err != nil {
+		return
+	}
+	var out [][]byte
+	var deliver []Message
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	now := s.now()
+	switch typ {
+	case TypeData:
+		deliver = s.onData(seq, v.(Data), now, &out)
+	case TypeAck:
+		s.onAck(v.(Ack), now, &out)
+	}
+	s.pump(now, &out)
+	s.arm(now)
+	s.mu.Unlock()
+	s.flush(out)
+	for _, m := range deliver {
+		select {
+		case s.incoming <- m:
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+func (s *Session) flush(out [][]byte) {
+	for _, b := range out {
+		if err := s.send(b); err != nil {
+			s.mu.Lock()
+			s.stats.SendErrors++
+			s.mu.Unlock()
+		}
+	}
+}
+
+// ---- receive side ----
+
+func (s *Session) onData(seq uint16, d Data, now time.Time, out *[][]byte) []Message {
+	switch s.rx.check(seq) {
+	case rxDup:
+		s.stats.DupData++
+		s.ackNow(out) // our ACK was probably lost
+		return nil
+	case rxOutside:
+		return nil
+	}
+	m := s.posts[d.RequestID]
+	if m == nil {
+		m = s.partial[d.RequestID]
+		if m == nil {
+			if !s.cfg.DeliverUnposted {
+				// No buffer yet: leave the seq unreceived so the peer
+				// retransmits it after the buffer is posted.
+				s.stats.DroppedUnposted++
+				return nil
+			}
+			m = &rxMsg{id: d.RequestID}
+			m.resetProgress()
+			s.partial[d.RequestID] = m
+		}
+	}
+	if m.place(d) != nil {
+		return nil // incoming message too large: drop un-ACKed
+	}
+	inOrder := seq == SeqAdd(s.rx.cum, 1)
+	s.rx.mark(seq)
+	s.unacked++
+
+	var deliver []Message
+	if m.complete() {
+		if m.posted {
+			delete(s.posts, m.id)
+			m.ch <- RecvResult{N: m.end, HdrN: m.hdrN, Err: m.err}
+		} else {
+			delete(s.partial, m.id)
+			deliver = append(deliver, Message{RequestID: m.id, AppHdr: m.hdr, Data: m.buf[:m.end]})
+		}
+	}
+
+	// ACK policy: every ackEvery packets, on FIN, immediately on any gap
+	// (out-of-order arrival or holes still open), else within ackDelay.
+	if s.unacked >= ackEvery || d.Flags&FlagFIN != 0 || !inOrder || s.rx.ooo > 0 {
+		s.ackNow(out)
+	} else if s.delackAt.IsZero() {
+		s.delackAt = now.Add(ackDelay)
+	}
+	return deliver
+}
+
+func (s *Session) ackNow(out *[][]byte) {
+	lo, hi := s.rx.sack()
+	*out = append(*out, MarshalAck(Ack{Cum: s.rx.cum, Rwnd: MaxWindow, SackLo: lo, SackHi: hi}))
+	s.unacked, s.delackAt = 0, time.Time{}
+	s.stats.AcksSent++
+}
+
+// ---- transmit side ----
+
+func (s *Session) span() int { return int((s.nextSeq - s.una) & seqMask) }
+
+func (s *Session) busy() bool { return s.span() > 0 || len(s.queue) > 0 }
+
+func (s *Session) window() int {
+	w := defaultWindow
+	if s.cfg.CC != nil {
+		w = s.cfg.CC.Window()
+	}
+	if w > MaxWindow {
+		w = MaxWindow
+	}
+	if w > s.peerRwnd {
+		w = s.peerRwnd
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+// pump sequences and transmits queued packets while the window allows.
+func (s *Session) pump(now time.Time, out *[][]byte) {
+	if s.dead {
+		return
+	}
+	for len(s.queue) > 0 && s.span() < s.window() {
+		m := s.queue[0]
+		b := m.pkts[m.next]
+		m.pkts[m.next] = nil
+		m.next++
+		if m.next == len(m.pkts) {
+			s.queue[0] = nil
+			s.queue = s.queue[1:]
+		}
+		seq := s.nextSeq
+		s.nextSeq = SeqAdd(seq, 1)
+		le.PutUint16(b, base(TypeData, seq))
+		s.ring[seq] = &txPkt{b: b, msg: m, firstSent: now, lastSent: now}
+		*out = append(*out, b)
+		s.stats.DataSent++
+	}
+}
+
+func (s *Session) retransmit(p *txPkt, now time.Time, out *[][]byte) {
+	p.retx = true
+	p.lastSent = now
+	*out = append(*out, p.b)
+	s.stats.Retransmits++
+}
+
+func (s *Session) onAck(a Ack, now time.Time, out *[][]byte) {
+	s.stats.AcksRecv++
+	s.peerRwnd = int(a.Rwnd)
+	span := s.span()
+	if span == 0 {
+		return
+	}
+	newly := 0
+	var rtt time.Duration
+	var newest time.Time
+	ack := func(seq uint16) {
+		p := s.ring[seq]
+		if p == nil || p.acked {
+			return
+		}
+		p.acked = true
+		newly++
+		if !p.retx { // Karn: only never-retransmitted packets give samples
+			if p.firstSent.After(newest) || newest.IsZero() {
+				newest, rtt = p.firstSent, now.Sub(p.firstSent)
+			}
+			if p.lastSent.After(s.rackSent) {
+				s.rackSent = p.lastSent
+			}
+		}
+		if p.msg.remaining--; p.msg.remaining == 0 {
+			s.finish(p.msg, nil)
+		}
+	}
+	inFlight := func(seq uint16) bool { return int((seq-s.una)&seqMask) < span }
+
+	// Cumulative part: valid when cum+1 lies in [una, nextSeq].
+	if d := int((a.Cum + 1 - s.una) & seqMask); d <= span {
+		for i := 0; i < d; i++ {
+			ack(SeqAdd(s.una, i))
+		}
+	}
+	// Selective part.
+	for i := 0; i < 64; i++ {
+		var bit bool
+		if i < 32 {
+			bit = a.SackLo&(1<<i) != 0
+		} else {
+			bit = a.SackHi&(1<<(i-32)) != 0
+		}
+		if seq := SeqAdd(a.Cum, 1+i); bit && inFlight(seq) {
+			ack(seq)
+		}
+	}
+	for s.una != s.nextSeq && s.ring[s.una] != nil && s.ring[s.una].acked {
+		s.ring[s.una] = nil
+		s.una = SeqAdd(s.una, 1)
+	}
+	if newly > 0 {
+		s.lastProgress = now
+		if !newest.IsZero() {
+			s.rto.sample(rtt)
+		} else {
+			rtt = 0
+		}
+		if s.cfg.CC != nil {
+			s.cfg.CC.OnAck(newly, rtt)
+		}
+	}
+	s.detectLoss(a.Cum, now, out)
+}
+
+// detectLoss retransmits holes the peer's SACK shows (RACK-style): an
+// unacked packet within the SACK range (up to cum+64) is lost when a packet
+// sent more than reoWnd after it has been ACKed. Because a retransmission
+// refreshes lastSent, each hole is resent at most once per round trip.
+func (s *Session) detectLoss(cum uint16, now time.Time, out *[][]byte) {
+	if s.rackSent.IsZero() || s.span() == 0 {
+		return
+	}
+	reo := s.rto.srtt / 4
+	if reo < minReoWnd {
+		reo = minReoWnd
+	}
+	limit := int((SeqAdd(cum, 65) - s.una) & seqMask)
+	if limit >= 2048 { // cum is behind una: stale ACK
+		return
+	}
+	if sp := s.span(); limit > sp {
+		limit = sp
+	}
+	lost := false
+	for i := 0; i < limit; i++ {
+		p := s.ring[SeqAdd(s.una, i)]
+		if p != nil && !p.acked && s.rackSent.Sub(p.lastSent) > reo {
+			s.retransmit(p, now, out)
+			lost = true
+		}
+	}
+	if lost && (s.lastLoss.IsZero() || now.Sub(s.lastLoss) >= s.rto.srtt) {
+		s.lastLoss = now
+		if s.cfg.CC != nil {
+			s.cfg.CC.OnLoss()
+		}
+	}
+}
+
+// ---- timer ----
+
+// arm re-arms the single timer to the earliest of: delayed ACK, the
+// earliest packet RTO expiry, the dead-peer deadline.
+func (s *Session) arm(now time.Time) {
+	var next time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	consider(s.delackAt)
+	if s.busy() && !s.dead {
+		consider(s.lastProgress.Add(s.cfg.DeadPeer))
+		consider(s.rtoDeadline())
+	}
+	if next.IsZero() {
+		s.timer.Stop()
+		return
+	}
+	d := next.Sub(now)
+	if d < 0 {
+		d = 0
+	}
+	s.timer.Reset(d)
+}
+
+func (s *Session) onTimer() {
+	var out [][]byte
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	now := s.now()
+	if !s.delackAt.IsZero() && !now.Before(s.delackAt) {
+		s.ackNow(&out)
+	}
+	if s.busy() && !s.dead {
+		if now.Sub(s.lastProgress) >= s.cfg.DeadPeer {
+			// Keep the receive side and posted buffers: the session is
+			// resumable via HELLO (Reset) and request re-issue.
+			s.dead = true
+			s.failAll(ErrDeadPeer)
+		} else {
+			s.onRTO(now, &out)
+		}
+	}
+	s.pump(now, &out)
+	s.arm(now)
+	s.mu.Unlock()
+	s.flush(out)
+}
+
+// rtoDeadline is when the retransmission timer expires: one RTO after the
+// later of the oldest unacked packet's (re)transmission and the last ACK
+// that acknowledged new data (RFC 6298 5.3: restart the timer on progress).
+// Anchoring on progress keeps a tight RTO from firing while ACKs are still
+// arriving for an ACK-clocked window. Zero when nothing is unacked.
+func (s *Session) rtoDeadline() time.Time {
+	var oldest time.Time
+	for seq := s.una; seq != s.nextSeq; seq = SeqAdd(seq, 1) {
+		if p := s.ring[seq]; p != nil && !p.acked && (oldest.IsZero() || p.lastSent.Before(oldest)) {
+			oldest = p.lastSent
+		}
+	}
+	if oldest.IsZero() {
+		return oldest
+	}
+	if s.lastProgress.After(oldest) {
+		oldest = s.lastProgress
+	}
+	return oldest.Add(s.rto.get())
+}
+
+// onRTO handles the retransmission timer: back the RTO off once and resend
+// every unacked packet whose own RTO has expired (normally the whole
+// stalled window, which then stays together under backoff).
+func (s *Session) onRTO(now time.Time, out *[][]byte) {
+	dl := s.rtoDeadline()
+	if dl.IsZero() || now.Before(dl) {
+		return
+	}
+	r := s.rto.get()
+	s.stats.Timeouts++
+	s.rto.backoff()
+	if g := s.rto.get(); g > s.stats.MaxRTO {
+		s.stats.MaxRTO = g
+	}
+	for seq := s.una; seq != s.nextSeq; seq = SeqAdd(seq, 1) {
+		if p := s.ring[seq]; p != nil && !p.acked && now.Sub(p.lastSent) >= r {
+			s.retransmit(p, now, out)
+		}
+	}
+	s.lastLoss = now
+	if s.cfg.CC != nil {
+		s.cfg.CC.OnLoss()
+	}
+}
