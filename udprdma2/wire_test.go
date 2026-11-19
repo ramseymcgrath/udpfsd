@@ -90,7 +90,7 @@ func TestRoundTrip(t *testing.T) {
 func TestParseShort(t *testing.T) {
 	pkts := [][]byte{
 		MarshalHello(Hello{ServiceID: ServiceID, Version: Version, PadLen: 4}),
-		MarshalData(Data{Seq: 1, HdrWords: 2, AppHdr: make([]byte, 8), Payload: make([]byte, 16)}),
+		MarshalData(Data{Seq: 1, Flags: FlagFIRST, AppHdr: make([]byte, 8), Payload: make([]byte, 16)}),
 		MarshalAck(Ack{}),
 	}
 	for _, p := range pkts {
@@ -138,6 +138,9 @@ func TestSeqWrap(t *testing.T) {
 	if SeqLess(0, 2049) {
 		t.Error("0<2049")
 	}
+	if SeqLess(0, 2048) || SeqLess(2048, 0) {
+		t.Error("half-window boundary")
+	}
 	if SeqLess(5, 5) {
 		t.Error("5<5")
 	}
@@ -145,9 +148,36 @@ func TestSeqWrap(t *testing.T) {
 
 func FuzzParse(f *testing.F) {
 	f.Add(MarshalHello(Hello{ServiceID: ServiceID, Version: Version, PadLen: 4}))
-	f.Add(MarshalData(Data{Seq: 3, HdrWords: 1, AppHdr: make([]byte, 4), Payload: []byte("x")}))
+	f.Add(MarshalData(Data{Seq: 3, Flags: FlagFIRST, AppHdr: make([]byte, 4), Payload: []byte("x")}))
 	f.Add(MarshalAck(Ack{Cum: 1}))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		_, _, _, _ = Parse(b)
 	})
+}
+
+func TestParseAppHdrRequiresFirst(t *testing.T) {
+	p := MarshalData(Data{Flags: FlagFIRST, AppHdr: make([]byte, 8), Payload: []byte{1}})
+	p[13] = 0 // clear FIRST
+	if _, _, _, err := Parse(p); err == nil {
+		t.Fatal("app header without FIRST accepted")
+	}
+}
+
+func TestMarshalDataPanics(t *testing.T) {
+	cases := map[string]Data{
+		"unaligned":   {Flags: FlagFIRST, AppHdr: make([]byte, 6)},
+		"too long":    {Flags: FlagFIRST, AppHdr: make([]byte, 64)},
+		"no FIRST":    {AppHdr: make([]byte, 4)},
+		"big payload": {Payload: make([]byte, 65536)},
+	}
+	for name, d := range cases {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: no panic", name)
+				}
+			}()
+			MarshalData(d)
+		}()
+	}
 }

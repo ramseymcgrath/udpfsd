@@ -77,9 +77,19 @@ func MarshalHello(h Hello) []byte {
 	return b
 }
 
-// MarshalData encodes d. data_len is len(Payload); AppHdr is written as given
-// (callers keep len(AppHdr) == HdrWords*4).
+// MarshalData encodes d. data_len is len(Payload); hdr_words is derived from
+// len(AppHdr) (HdrWords is ignored). Panics on malformed input.
 func MarshalData(d Data) []byte {
+	if len(d.AppHdr)%4 != 0 || len(d.AppHdr) > 60 {
+		panic("udprdma2: AppHdr length must be a multiple of 4 and <= 60")
+	}
+	if len(d.AppHdr) > 0 && d.Flags&FlagFIRST == 0 {
+		panic("udprdma2: AppHdr requires FlagFIRST")
+	}
+	if len(d.Payload) > 65535 {
+		panic("udprdma2: Payload exceeds 65535 bytes")
+	}
+	d.HdrWords = uint8(len(d.AppHdr) / 4)
 	b := make([]byte, DataHdrLen+len(d.AppHdr)+len(d.Payload))
 	le.PutUint16(b[0:], base(TypeData, d.Seq))
 	le.PutUint32(b[2:], d.RequestID)
@@ -134,6 +144,9 @@ func Parse(b []byte) (typ uint8, seq uint16, v any, err error) {
 			Offset:    le.Uint32(b[6:]),
 			HdrWords:  b[12],
 			Flags:     b[13],
+		}
+		if d.HdrWords != 0 && d.Flags&FlagFIRST == 0 {
+			return typ, seq, nil, ErrData
 		}
 		dl := int(le.Uint16(b[10:]))
 		hl := int(d.HdrWords) * 4
