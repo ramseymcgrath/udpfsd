@@ -315,6 +315,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 				delete(s.byAddr, old.String())
 			}
 			pr.addr.Store(&a)
+			pr.setTags(&a)
 			pr.rebinds.Add(1)
 			s.stats.rebinds.Add(1)
 			log.Printf("udpfsd2: session %08x rebound %s -> %s", h.SessionID, old, &a)

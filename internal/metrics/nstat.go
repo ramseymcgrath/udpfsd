@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -56,11 +57,101 @@ func ParseNSTAT(line string) (map[string]float64, bool) {
 	return out, len(out) > 0
 }
 
+// Framing (ruling R15): a record is one "NSTAT " line terminated by '\n'
+// (CRLF accepted). The IOP emits each full line in a single sendto ending in
+// '\n'. A datagram may carry several terminated lines; a final line without
+// a terminator is truncated or split, so it is discarded. A prefix before
+// "NSTAT " (e.g. a udptty tag) is tolerated. Per session, at most
+// maxSessionKeys distinct keys are forwarded (extra keys dropped) and at
+// most one datagram per minNSTATGap is accepted (the rest dropped); every
+// drop is counted (NSTATStats, and udpfsd.nstat_dropped with a reason tag).
+const (
+	maxSessionKeys = 64
+	minNSTATGap    = 100 * time.Millisecond
+	maxSessions    = 1024 // limiter-state entries kept before it is reset
+)
+
+// NSTATStats counts datagrams and keys the listener dropped.
+type NSTATStats struct {
+	RateLimited  uint64 // datagrams dropped by the per-session rate limit
+	KeysDropped  uint64 // keys dropped by the per-session distinct-key cap
+	Unterminated uint64 // trailing lines discarded for lacking '\n'
+}
+
+type sessState struct {
+	last time.Time
+	keys map[string]struct{}
+}
+
 // NSTATListener receives NSTAT datagrams and forwards each key as the gauge
 // ps2.client.<key>, tagged session:<hex>.
 type NSTATListener struct {
 	conn *net.UDPConn
 	wg   sync.WaitGroup
+	sink Sink
+
+	mu       sync.Mutex
+	sessions map[string]*sessState
+	stats    NSTATStats
+}
+
+// Stats returns the drop counters.
+func (l *NSTATListener) Stats() NSTATStats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats
+}
+
+func (l *NSTATListener) drop(reason string, n uint64) {
+	l.mu.Lock()
+	switch reason {
+	case "rate":
+		l.stats.RateLimited += n
+	case "keys":
+		l.stats.KeysDropped += n
+	default:
+		l.stats.Unterminated += n
+	}
+	l.mu.Unlock()
+	l.sink.Count("udpfsd.nstat_dropped", int64(n), "reason:"+reason)
+}
+
+// admit applies the per-session rate limit to one datagram.
+func (l *NSTATListener) admit(sess string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.sessions) >= maxSessions {
+		l.sessions = map[string]*sessState{}
+	}
+	st := l.sessions[sess]
+	if st == nil {
+		st = &sessState{keys: map[string]struct{}{}}
+		l.sessions[sess] = st
+	}
+	now := time.Now()
+	if !st.last.IsZero() && now.Sub(st.last) < minNSTATGap {
+		return false
+	}
+	st.last = now
+	return true
+}
+
+// allowKey reports whether sess may forward key (distinct-key cap).
+func (l *NSTATListener) allowKey(sess, key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st := l.sessions[sess]
+	if st == nil {
+		return false
+	}
+	if _, ok := st.keys[key]; ok {
+		return true
+	}
+	if len(st.keys) >= maxSessionKeys {
+		return false
+	}
+	st.keys[key] = struct{}{}
+	return true
 }
 
 // ListenNSTAT binds addr. lookup maps a source IP (the port is ignored) to
@@ -74,7 +165,7 @@ func ListenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), 
 	if err != nil {
 		return nil, err
 	}
-	l := &NSTATListener{conn: c}
+	l := &NSTATListener{conn: c, sink: sink, sessions: map[string]*sessState{}}
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
@@ -91,14 +182,33 @@ func ListenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), 
 			if !ok {
 				continue
 			}
-			for _, line := range strings.FieldsFunc(string(buf[:n]), func(r rune) bool { return r == '\n' || r == '\r' }) {
-				m, ok := ParseNSTAT(line)
+			if !l.admit(sess) {
+				l.drop("rate", 1)
+				continue
+			}
+			data := string(buf[:n])
+			if !strings.HasSuffix(data, "\n") {
+				// Discard the unterminated trailing line (R15).
+				k := strings.LastIndexByte(data, '\n')
+				data = data[:k+1]
+				l.drop("unterminated", 1)
+			}
+			var droppedKeys uint64
+			for _, line := range strings.Split(data, "\n") {
+				m, ok := ParseNSTAT(strings.TrimSuffix(line, "\r"))
 				if !ok {
 					continue
 				}
 				for k, v := range m {
+					if !l.allowKey(sess, k) {
+						droppedKeys++
+						continue
+					}
 					sink.Gauge("ps2.client."+k, v, "session:"+sess)
 				}
+			}
+			if droppedKeys > 0 {
+				l.drop("keys", droppedKeys)
 			}
 		}
 	}()

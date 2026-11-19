@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // Sink receives metrics. Implementations must not block.
@@ -32,7 +33,9 @@ type Statsd struct {
 	errors atomic.Uint64
 }
 
-// NewStatsd connects a UDP socket to addr (an IP:port; no DNS is needed).
+// NewStatsd connects a UDP socket to addr. addr should be an IP:port: a
+// hostname is resolved once here, and host-network containers cannot use
+// Docker DNS names.
 func NewStatsd(addr string) (Sink, error) {
 	a, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
@@ -59,7 +62,9 @@ func (s *Statsd) send(name, val, typ string, tags []string) {
 		b.WriteString("|#")
 		b.WriteString(strings.Join(tags, ","))
 	}
-	// A UDP write to a socket never waits for the receiver.
+	// Datagram writes rarely block, but a full socket buffer could stall the
+	// caller (request_ms is emitted from the worker), so bound each write.
+	s.conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 	if _, err := s.conn.Write([]byte(b.String())); err != nil {
 		s.errors.Add(1)
 	}

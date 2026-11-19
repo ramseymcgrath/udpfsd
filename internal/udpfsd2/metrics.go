@@ -33,13 +33,12 @@ func (s *Server) sessionForIP(ip net.IP) (string, bool) {
 	return fmt.Sprintf("%08x", best.id), true
 }
 
-func (p *peer) tags() []string {
-	t := []string{fmt.Sprintf("session:%08x", p.id)}
-	if a := p.addr.Load(); a != nil {
-		t = append(t, "peer:"+a.IP.String())
-	}
-	return t
+func (p *peer) setTags(a *net.UDPAddr) {
+	t := []string{fmt.Sprintf("session:%08x", p.id), "peer:" + a.IP.String()}
+	p.tagCache.Store(&t)
 }
+
+func (p *peer) tags() []string { return *p.tagCache.Load() }
 
 // emitMetrics runs per session: gauges and count deltas every MetricsEvery,
 // and one udpfsd.stall per episode of more than StallAfter without progress
@@ -72,6 +71,8 @@ func (p *peer) emitMetrics() {
 		p.mu.Unlock()
 		sink.Gauge("udpfsd.queue_depth", float64(depth), tags...)
 
+		// loss_ratio = retransmits / (retransmits + first transmissions)
+		// over the tick, so it lies in [0, 1].
 		dRetx, dSent := st.Retransmits-prev.retx, st.DataSent-prev.sent
 		if total := dRetx + dSent; total > 0 {
 			sink.Gauge("udpfsd.loss_ratio", float64(dRetx)/float64(total), tags...)
@@ -91,7 +92,10 @@ func (p *peer) emitMetrics() {
 		}
 		prev.retx, prev.sent = st.Retransmits, st.DataSent
 
-		m := st.AcksRecv + st.DataSent + st.Retransmits + p.completed.Load()
+		// Progress is ACKs from the client or requests executed. Sending
+		// or retransmitting is not progress: a blackholed client is
+		// retransmitted to forever.
+		m := st.AcksRecv + p.completed.Load()
 		if m != marker || outstanding == 0 {
 			marker, lastProgress, stalled = m, time.Now(), false
 		} else if !stalled && time.Since(lastProgress) > p.srv.cfg.StallAfter {

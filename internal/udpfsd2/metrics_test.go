@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pcm720/udpfsd/internal/linkemu"
 	"github.com/pcm720/udpfsd/udpfs2client"
+	"github.com/pcm720/udpfsd/udprdma2"
 )
 
 type recSink struct {
@@ -113,5 +115,33 @@ func TestNSTATDisabledByDefault(t *testing.T) {
 	e := newEnv(t, Config{})
 	if e.srv.NSTATAddr() != nil {
 		t.Fatal("NSTAT listener running without NSTATAddr")
+	}
+}
+
+// A client whose ACKs never arrive is a network stall: one episode, even
+// though the server keeps retransmitting.
+func TestMetricsStallBlackholedClient(t *testing.T) {
+	rs := &recSink{}
+	e := newEnv(t, Config{Metrics: rs, MetricsEvery: 30 * time.Millisecond, StallAfter: 150 * time.Millisecond})
+	e.file(t, "big.bin", randBytes(5, 8<<20))
+	px := newProxy(t, e.srv, linkemu.Config{}, linkemu.Config{})
+	c := dial(t, px.Disc(), 0x55, udpfs2client.Options{})
+	h, err := c.Open("big.bin", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// From now on no ACK or HELLO reaches the server; DATA (requests) does.
+	px.setDrop(func(b []byte) bool {
+		typ := b[0] & 0xF
+		return typ == udprdma2.TypeAck || typ == udprdma2.TypeHello
+	}, nil)
+	c.ReadAsync(h, 0, 8<<20)
+	rs.waitFor(t, "c", "udpfsd.stall")
+	time.Sleep(600 * time.Millisecond)
+	if n := len(rs.find("c", "udpfsd.stall")); n != 1 {
+		t.Fatalf("stall episodes = %d, want 1", n)
+	}
+	if len(rs.find("c", "udpfsd.retransmits")) == 0 {
+		t.Log("note: no retransmits observed")
 	}
 }
