@@ -356,7 +356,8 @@ func (c *Client) probe(sizes []int, timeout time.Duration) (int, udprdma2.Hello,
 				// request sent in best's epoch would be dropped. Confirm
 				// with one more HELLO past every probe (payload best's);
 				// the session is still fresh, so this is no resume.
-				ack, _, err := c.exchangeLocked(int(best.MaxPayload), epoch, false)
+				// Bounded by the remaining dial deadline.
+				ack, _, err := c.exchangeLocked(int(best.MaxPayload), epoch, false, deadline)
 				if err != nil {
 					return 0, udprdma2.Hello{}, err
 				}
@@ -400,13 +401,14 @@ func resumeEpoch(adopted uint8, elapsed time.Duration) uint8 {
 func (c *Client) handshake(p int, adopted uint8) (udprdma2.Hello, uint8, error) {
 	c.helloMu.Lock()
 	defer c.helloMu.Unlock()
-	return c.exchangeLocked(p, adopted, true)
+	return c.exchangeLocked(p, adopted, true, nil)
 }
 
 // exchangeLocked repeats HELLO(p, adopted + 1) every HelloInterval until
-// that epoch is answered; with advance, the epoch follows resumeEpoch.
+// that epoch is answered; with advance, the epoch follows resumeEpoch. A
+// non-nil expire bounds it (nil: until answered or closed).
 // c.helloMu held.
-func (c *Client) exchangeLocked(p int, adopted uint8, advance bool) (udprdma2.Hello, uint8, error) {
+func (c *Client) exchangeLocked(p int, adopted uint8, advance bool, expire <-chan time.Time) (udprdma2.Hello, uint8, error) {
 	c.drainAcks()
 	start := time.Now()
 	epoch := adopted + 1
@@ -426,6 +428,8 @@ func (c *Client) exchangeLocked(p int, adopted uint8, advance bool) (udprdma2.He
 				b = c.hello(p, epoch)
 			}
 			c.sendHello(b)
+		case <-expire:
+			return udprdma2.Hello{}, epoch, fmt.Errorf("udpfs2client: no HELLO_ACK from %s for the settle confirm", c.discAddr)
 		case <-c.ctx.Done():
 			return udprdma2.Hello{}, epoch, ErrClosed
 		}

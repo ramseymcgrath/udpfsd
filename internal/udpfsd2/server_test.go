@@ -760,11 +760,7 @@ func TestSlowSettleResumeKeepsHandles(t *testing.T) {
 	p := newProxy(t, e.srv, lnk, lnk)
 	var acks atomic.Int32
 	p.mu.Lock()
-	p.dropS2C = func(b []byte) bool {
-		typ, _, _, err := udprdma2.Parse(b)
-		// drop the 2nd HELLO_ACK (the answer to probe E+1)
-		return err == nil && typ == udprdma2.TypeHelloAck && acks.Add(1) == 2
-	}
+	p.dropS2C = settleDrop(&acks, false)
 	p.mu.Unlock()
 	c := dial(t, p.Disc(), 0x5E77, udpfs2client.Options{StallTimeout: 2 * time.Second})
 	srvEpoch := func() uint8 {
@@ -793,4 +789,68 @@ func TestSlowSettleResumeKeepsHandles(t *testing.T) {
 		t.Fatalf("read after resume: %v", err)
 	}
 	t.Logf("client stats %+v", c.Stats())
+}
+
+// settleDrop returns a proxy S2C filter that drops the HELLO_ACK for probe
+// E+1, E being the client's first probe epoch (taken from the first
+// HELLO_ACK, the answer to probe E), so the client settles on E with the
+// server at E+1. With all, every later HELLO_ACK (the settle confirm and
+// on) is dropped too.
+func settleDrop(acks *atomic.Int32, all bool) func(b []byte) bool {
+	var first atomic.Int32 // first ack epoch + 1; 0 = none yet
+	return func(b []byte) bool {
+		typ, _, v, err := udprdma2.Parse(b)
+		if err != nil || typ != udprdma2.TypeHelloAck {
+			return false
+		}
+		acks.Add(1)
+		ep := v.(udprdma2.Hello).Epoch
+		first.CompareAndSwap(0, int32(ep)+1)
+		e := uint8(first.Load() - 1)
+		if ep == e+1 {
+			return true
+		}
+		return all && int8(ep-e) > 1
+	}
+}
+
+// The settle confirm is bounded by DialTimeout: the server answers probe E
+// only (the answer to E+1 and every later HELLO_ACK lost), so Dial must
+// fail within DialTimeout plus slack instead of repeating the confirm
+// forever.
+func TestSettleConfirmHonorsDialTimeout(t *testing.T) {
+	e := newEnv(t, Config{})
+	lnk := linkemu.Config{Delay: 200 * time.Millisecond, Seed: 5}
+	p := newProxy(t, e.srv, lnk, lnk)
+	var acks atomic.Int32
+	p.mu.Lock()
+	p.dropS2C = settleDrop(&acks, true)
+	p.mu.Unlock()
+	const timeout = 2 * time.Second
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		c, err := udpfs2client.Dial(p.Disc(), 0x5E78, udpfs2client.Options{
+			LocalAddr: "127.0.0.1:0", DialTimeout: timeout})
+		if c != nil {
+			c.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		el := time.Since(start)
+		if err == nil {
+			t.Fatal("dial succeeded with every HELLO_ACK after probe E dropped")
+		}
+		if el > timeout+time.Second {
+			t.Fatalf("dial took %v (DialTimeout %v)", el, timeout)
+		}
+		if acks.Load() < 3 {
+			t.Fatalf("only %d HELLO_ACKs seen: settle confirm never sent", acks.Load())
+		}
+		t.Logf("dial failed after %v (%d HELLO_ACKs): %v", el, acks.Load(), err)
+	case <-time.After(timeout + 5*time.Second):
+		t.Fatal("dial hung past DialTimeout (settle confirm unbounded)")
+	}
 }
