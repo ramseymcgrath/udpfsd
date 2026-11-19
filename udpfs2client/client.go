@@ -2,13 +2,17 @@
 // how the v2 server is tested before the PS2 client exists, and it follows
 // the client rules of the wire spec: a random first epoch and previous+1
 // on every HELLO, the reply buffer posted before the request is sent,
-// 24-bit request_ids unique among in-flight requests, and after a resume
-// (stall, Rebind) every outstanding request is re-issued with its original
-// request_id, in request order.
+// 24-bit request_ids unique among in-flight requests, at most one mutating
+// request outstanding (R13; reads pipeline freely), and after a resume
+// (stall, Rebind) every outstanding request is re-issued byte-identical
+// with its original request_id, in request order. If the server answers a
+// resume with resumed=0 the session is lost: outstanding requests fail
+// with ErrSessionLost and are never re-issued (R14).
 package udpfs2client
 
 import (
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,8 +35,12 @@ type Options struct {
 	MaxPayload int
 	// StallTimeout: with requests outstanding and nothing received from
 	// the server for this long, the client re-HELLOs (resume) and
-	// re-issues them. Default 3 s.
+	// re-issues them. Default (the wire spec rule) min(4 × RTO, 3 s),
+	// using the transport's current RTO.
 	StallTimeout time.Duration
+	// UnsafePipelineMutating lets mutating requests overlap, breaking R13.
+	// Tests only (to check the server notices a non-conforming client).
+	UnsafePipelineMutating bool
 	// HelloInterval between HELLO retransmissions; default 300 ms.
 	HelloInterval time.Duration
 	// DialTimeout bounds Dial; default 10 s.
@@ -55,10 +63,28 @@ type ReadResult struct {
 type Stats struct {
 	Resumes  uint64 // HELLO exchanges after the first
 	Reissued uint64 // re-issued requests the server acknowledged receiving
+	// SessionsLost counts resumes answered with resumed=0.
+	SessionsLost uint64
 }
 
 // ErrClosed is returned for requests on a closed Client.
 var ErrClosed = errors.New("udpfs2client: closed")
+
+// ErrSessionLost is returned for requests outstanding when the server
+// answered a resume with resumed=0 (it no longer had the session), and for
+// handles opened in the lost session.
+var ErrSessionLost = errors.New("udpfs2client: server lost the session")
+
+// NewSessionID returns a random 32-bit session id. The wire spec requires
+// a fresh random id per boot: two clients with the same id would take over
+// each other's session, handles and dedupe ring.
+func NewSessionID() uint32 {
+	var b [4]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return binary.LittleEndian.Uint32(b[:])
+}
 
 var probeSizes = []int{1408, 1280, 1152}
 
@@ -69,7 +95,8 @@ type call struct {
 	replyBuf []byte
 	replyHdr []byte
 	res      <-chan udprdma2.RecvResult
-	sends    int // send attempts started
+	sends    int  // send attempts started
+	lost     bool // failed by session loss
 }
 
 // Client is a v2 UDPFS client session.
@@ -90,25 +117,31 @@ type Client struct {
 	epoch     uint8
 	payload   int
 	lastHello []byte
-	helloAck  chan udprdma2.Hello
+	helloAck  chan helloAck
 	resumed   bool
 	nextID    uint32
 	calls     map[uint32]*call
+	gone      map[Handle]struct{} // handles of a lost session
+	handles   map[Handle]struct{} // handles opened in this session
+	mutMu     sync.Mutex          // R13: one mutating request at a time
 
-	stats  struct{ resumes, reissued atomic.Uint64 }
+	stats  struct{ resumes, reissued, lost atomic.Uint64 }
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
+type helloAck struct {
+	h      udprdma2.Hello
+	pktLen int
+}
+
 // Dial opens a session with the server whose discovery socket is at
-// serverAddr. sessionID identifies the session across rebinds.
+// serverAddr. sessionID identifies the session across rebinds; use
+// NewSessionID (random per boot) outside tests.
 func Dial(serverAddr string, sessionID uint32, opts Options) (*Client, error) {
 	if opts.LocalAddr == "" {
 		opts.LocalAddr = "0.0.0.0:0"
-	}
-	if opts.StallTimeout <= 0 {
-		opts.StallTimeout = 3 * time.Second
 	}
 	if opts.HelloInterval <= 0 {
 		opts.HelloInterval = 300 * time.Millisecond
@@ -128,9 +161,11 @@ func Dial(serverAddr string, sessionID uint32, opts Options) (*Client, error) {
 		sessionID: sessionID,
 		discAddr:  da,
 		epoch:     uint8(rand.Intn(256)),
-		helloAck:  make(chan udprdma2.Hello, 8),
+		helloAck:  make(chan helloAck, 16),
 		nextID:    1,
 		calls:     map[uint32]*call{},
+		gone:      map[Handle]struct{}{},
+		handles:   map[Handle]struct{}{},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	conn, err := listen(opts.LocalAddr)
@@ -145,13 +180,14 @@ func Dial(serverAddr string, sessionID uint32, opts Options) (*Client, error) {
 	if opts.MaxPayload > 0 {
 		sizes = []int{opts.MaxPayload}
 	}
-	payload, ack, err := c.handshake(sizes, opts.DialTimeout)
+	payload, ack, err := c.probe(sizes, opts.DialTimeout)
 	if err != nil {
 		c.Close()
 		return nil, err
 	}
 	c.payload = payload
-	c.resumed = ack.Flags&1 != 0
+	c.epoch = ack.Epoch
+	c.resumed = false // probes after the first may see their own session
 	c.sess = udprdma2.NewSession(udprdma2.Config{
 		MaxPayload: payload,
 		DeadPeer:   opts.DeadPeer,
@@ -216,7 +252,7 @@ func (c *Client) readLoop(conn *net.UDPConn) {
 			a := *from
 			c.dataAddr.Store(&a)
 			select {
-			case c.helloAck <- h:
+			case c.helloAck <- helloAck{h, len(b)}:
 			default:
 			}
 		case udprdma2.TypeData, udprdma2.TypeAck:
@@ -239,96 +275,154 @@ func (c *Client) hello(payload int, epoch uint8) []byte {
 	})
 }
 
-// handshake sends HELLOs (one per candidate payload, largest first) until a
-// HELLO_ACK for the current epoch arrives, then returns the largest payload
-// acknowledged within one HelloInterval of the first answer.
-func (c *Client) handshake(sizes []int, timeout time.Duration) (int, udprdma2.Hello, error) {
-	c.helloMu.Lock()
-	defer c.helloMu.Unlock()
-	c.mu.Lock()
-	epoch := c.epoch
-	c.mu.Unlock()
-	for drained := false; !drained; {
+func (c *Client) drainAcks() {
+	for {
 		select {
 		case <-c.helloAck:
 		default:
-			drained = true
+			return
 		}
 	}
-	var deadline <-chan time.Time
-	if timeout > 0 {
-		deadline = time.After(timeout)
+}
+
+func (c *Client) sendHello(b []byte) {
+	c.mu.Lock()
+	c.lastHello = b
+	c.mu.Unlock()
+	conn := c.conn.Load()
+	if a := c.dataAddr.Load(); a != nil {
+		// Resume: unicast to the data socket; the discovery socket also
+		// answers in case the server restarted on a different data port.
+		conn.WriteToUDP(b, a)
 	}
-	tick := time.NewTicker(c.opts.HelloInterval)
-	defer tick.Stop()
-	send := func() {
-		for _, p := range sizes {
-			b := c.hello(p, epoch)
-			c.mu.Lock()
-			c.lastHello = b
-			c.mu.Unlock()
-			dst := c.discAddr
-			if a := c.dataAddr.Load(); a != nil {
-				// Resume: unicast to the data socket; the discovery
-				// socket also answers in case the server restarted on a
-				// different data port.
-				c.conn.Load().WriteToUDP(b, a)
-			}
-			c.conn.Load().WriteToUDP(b, dst)
-		}
-	}
-	send()
+	conn.WriteToUDP(b, c.discAddr)
+}
+
+// validAck checks a HELLO_ACK answers a probe of payload p: echoed size,
+// and padded to 14 + p so the downlink carried a full-size packet.
+func validAck(a helloAck, p int) bool {
+	return int(a.h.MaxPayload) == p && a.pktLen >= udprdma2.DataHdrLen+p
+}
+
+// probe finds the payload (wire spec, "UDPFS over v2"): probes go out one
+// at a time in descending size order, each a fresh HELLO with the next
+// epoch, until one is answered; after the first answer the client stops
+// probing and, unless the answer is for the newest probe sent, waits one
+// HelloInterval for its answer too; it adopts the
+// answered probe with the newest epoch, which is also the HELLO the server
+// answered last (the server keeps the payload of the most recent HELLO it
+// answered).
+func (c *Client) probe(sizes []int, timeout time.Duration) (int, udprdma2.Hello, error) {
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
+	c.drainAcks()
+	deadline := time.After(timeout)
+	sent := map[uint8]int{}
+	epoch := c.epoch
 	var best *udprdma2.Hello
 	var settle <-chan time.Time
+	for i := 0; ; i++ {
+		if best == nil {
+			if i > 0 {
+				epoch++
+			}
+			p := sizes[i%len(sizes)]
+			sent[epoch] = p
+			c.sendHello(c.hello(p, epoch))
+		}
+		interval := time.After(c.opts.HelloInterval)
+	wait:
+		for {
+			select {
+			case a := <-c.helloAck:
+				p, ok := sent[a.h.Epoch]
+				if !ok || !validAck(a, p) {
+					continue
+				}
+				if best == nil || int8(a.h.Epoch-best.Epoch) > 0 {
+					h := a.h
+					best = &h
+				}
+				if best.Epoch == epoch {
+					// The newest probe sent was answered: no later one can be.
+					return int(best.MaxPayload), *best, nil
+				}
+				if settle == nil {
+					settle = time.After(c.opts.HelloInterval)
+				}
+			case <-settle:
+				return int(best.MaxPayload), *best, nil
+			case <-interval:
+				break wait
+			case <-deadline:
+				return 0, udprdma2.Hello{}, fmt.Errorf("udpfs2client: no HELLO_ACK from %s", c.discAddr)
+			case <-c.ctx.Done():
+				return 0, udprdma2.Hello{}, ErrClosed
+			}
+		}
+	}
+}
+
+// handshake repeats one HELLO (payload p, epoch) every HelloInterval until
+// it is answered.
+func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, error) {
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
+	c.drainAcks()
+	b := c.hello(p, epoch)
+	tick := time.NewTicker(c.opts.HelloInterval)
+	defer tick.Stop()
+	c.sendHello(b)
 	for {
 		select {
-		case h := <-c.helloAck:
-			if h.Epoch != epoch {
-				continue
+		case a := <-c.helloAck:
+			if a.h.Epoch == epoch && validAck(a, p) {
+				return a.h, nil
 			}
-			if best == nil || h.MaxPayload > best.MaxPayload {
-				hh := h
-				best = &hh
-			}
-			if int(best.MaxPayload) == sizes[0] {
-				return int(best.MaxPayload), *best, nil
-			}
-			if settle == nil {
-				settle = time.After(c.opts.HelloInterval)
-			}
-		case <-settle:
-			return int(best.MaxPayload), *best, nil
 		case <-tick.C:
-			if best == nil {
-				send()
-			}
-		case <-deadline:
-			return 0, udprdma2.Hello{}, fmt.Errorf("udpfs2client: no HELLO_ACK from %s", c.discAddr)
+			c.sendHello(b)
 		case <-c.ctx.Done():
-			return 0, udprdma2.Hello{}, ErrClosed
+			return udprdma2.Hello{}, ErrClosed
 		}
 	}
 }
 
 // Resume performs a HELLO exchange with a new epoch (retrying until the
-// server answers or the client is closed), resets the transport and
-// re-issues every outstanding request with its original request_id.
+// server answers or the client is closed) and resets the transport. If the
+// server still had the session (resumed=1), every outstanding request is
+// re-issued, byte-identical, with its original request_id, in request
+// order. If not (resumed=0: the server lost it, e.g. idle expiry or a
+// restart), every outstanding request fails with ErrSessionLost, handles
+// of the old session become invalid, and Resume returns ErrSessionLost.
 func (c *Client) Resume() error {
 	c.resumeMu.Lock()
 	defer c.resumeMu.Unlock()
 	c.mu.Lock()
 	c.epoch++
-	payload := c.payload
+	epoch, payload := c.epoch, c.payload
 	c.mu.Unlock()
-	_, ack, err := c.handshake([]int{payload}, 0)
+	ack, err := c.handshake(payload, epoch)
 	if err != nil {
 		return err
 	}
 	c.stats.resumes.Add(1)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.resumed = ack.Flags&1 != 0
-	c.sess.SetMaxPayload(int(ack.MaxPayload))
-	c.sess.Reset(c.epoch)
+	c.sess.Reset(epoch)
+	c.lastRx.Store(time.Now().UnixNano())
+	if !c.resumed {
+		c.stats.lost.Add(1)
+		for id, cl := range c.calls {
+			cl.lost = true
+			c.sess.CancelRecv(id)
+		}
+		for h := range c.handles {
+			c.gone[h] = struct{}{}
+		}
+		c.handles = map[Handle]struct{}{}
+		return ErrSessionLost
+	}
 	ids := make([]uint32, 0, len(c.calls))
 	for id := range c.calls {
 		ids = append(ids, id)
@@ -337,8 +431,6 @@ func (c *Client) Resume() error {
 	for _, id := range ids {
 		c.startSend(c.calls[id]) // posts survive Reset; only re-send
 	}
-	c.lastRx.Store(time.Now().UnixNano())
-	c.mu.Unlock()
 	return nil
 }
 
@@ -383,13 +475,27 @@ func (c *Client) LastHelloResumed() bool {
 
 // Stats returns the client counters.
 func (c *Client) Stats() Stats {
-	return Stats{Resumes: c.stats.resumes.Load(), Reissued: c.stats.reissued.Load()}
+	return Stats{Resumes: c.stats.resumes.Load(), Reissued: c.stats.reissued.Load(), SessionsLost: c.stats.lost.Load()}
 }
 
-// supervise resumes the session when outstanding requests stall.
+// stallTimeout is Options.StallTimeout, or the wire spec rule
+// min(4 × RTO, 3 s).
+func (c *Client) stallTimeout() time.Duration {
+	if c.opts.StallTimeout > 0 {
+		return c.opts.StallTimeout
+	}
+	rto := c.sess.Stats().RTO
+	if rto <= 0 {
+		rto = time.Second
+	}
+	return min(4*rto, 3*time.Second)
+}
+
+// supervise resumes the session when outstanding requests stall: no
+// packet from the server for stallTimeout.
 func (c *Client) supervise() {
 	defer c.wg.Done()
-	t := time.NewTicker(min(c.opts.StallTimeout/4, 250*time.Millisecond))
+	t := time.NewTicker(25 * time.Millisecond)
 	defer t.Stop()
 	for {
 		select {
@@ -401,7 +507,7 @@ func (c *Client) supervise() {
 		n := len(c.calls)
 		c.mu.Unlock()
 		idle := time.Since(time.Unix(0, c.lastRx.Load()))
-		if n > 0 && idle > c.opts.StallTimeout {
+		if n > 0 && idle > c.stallTimeout() {
 			c.Resume()
 		}
 	}
@@ -426,7 +532,13 @@ func (c *Client) startSend(cl *call) {
 }
 
 // do posts the reply buffers, sends the request and returns the reply.
+// Mutating requests (everything but offset READ, BREAD and GETSTAT) are
+// serialized: at most one is outstanding (R13).
 func (c *Client) do(hdr, data []byte, replyCap int) (rhdr, rdata []byte, err error) {
+	if isMutating(hdr) && !c.opts.UnsafePipelineMutating {
+		c.mutMu.Lock()
+		defer c.mutMu.Unlock()
+	}
 	ch, cl, err := c.start(hdr, data, replyCap)
 	if err != nil {
 		return nil, nil, err
@@ -464,6 +576,12 @@ func (c *Client) wait(ch <-chan udprdma2.RecvResult, cl *call) ([]byte, []byte, 
 	select {
 	case r := <-ch:
 		if r.Err != nil {
+			c.mu.Lock()
+			lost := cl.lost
+			c.mu.Unlock()
+			if lost {
+				return nil, nil, ErrSessionLost
+			}
 			return nil, nil, r.Err
 		}
 		return cl.replyHdr[:r.HdrN], cl.replyBuf[:r.N], nil
@@ -486,6 +604,36 @@ func (c *Client) Close() error {
 }
 
 var le = binary.LittleEndian
+
+func isMutating(hdr []byte) bool {
+	if len(hdr) == 0 {
+		return true
+	}
+	switch udpfs.MsgType(hdr[0]) {
+	case udpfs.MsgReadReq:
+		return len(hdr) < 20
+	case udpfs.MsgBreadReq, udpfs.MsgGetstatReq:
+		return false
+	}
+	return true
+}
+
+// checkHandle fails fast for a handle of a lost session.
+func (c *Client) checkHandle(h Handle) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.gone[h]; ok {
+		return ErrSessionLost
+	}
+	return nil
+}
+
+// Raw sends one request (app header + data) and returns the raw reply.
+// For tools and tests; it follows the same R13 serialization as the typed
+// calls.
+func (c *Client) Raw(hdr, data []byte, replyCap int) (rhdr, rdata []byte, err error) {
+	return c.do(hdr, data, replyCap)
+}
 
 func result(rhdr []byte, want udpfs.MsgType, at int) (int32, error) {
 	if len(rhdr) < at+4 || udpfs.MsgType(rhdr[0]) != want {
@@ -518,11 +666,21 @@ func (c *Client) Open(path string, flags int) (Handle, error) {
 	if r < 0 {
 		return 0, udpfs.Errno(r)
 	}
+	c.mu.Lock()
+	c.handles[Handle(r)] = struct{}{}
+	delete(c.gone, Handle(r))
+	c.mu.Unlock()
 	return Handle(r), nil
 }
 
 // CloseFile closes a handle.
 func (c *Client) CloseFile(h Handle) error {
+	if err := c.checkHandle(h); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	delete(c.handles, h)
+	c.mu.Unlock()
 	hdr := make([]byte, 8)
 	hdr[0] = byte(udpfs.MsgCloseReq)
 	le.PutUint32(hdr[4:], uint32(h))
@@ -550,6 +708,10 @@ func readHdr(h Handle, off int64, n int) []byte {
 // (pipelining). The result is short at end of file.
 func (c *Client) ReadAsync(h Handle, off int64, n int) <-chan ReadResult {
 	out := make(chan ReadResult, 1)
+	if err := c.checkHandle(h); err != nil {
+		out <- ReadResult{Err: err}
+		return out
+	}
 	ch, cl, err := c.start(readHdr(h, off, n), nil, n)
 	if err != nil {
 		out <- ReadResult{Err: err}
@@ -581,7 +743,12 @@ func (c *Client) Read(h Handle, off int64, n int) ([]byte, error) {
 // Write writes b at off. It returns once the server has applied and
 // fsynced it; across resumes it is re-issued with the same request_id and
 // applied exactly once.
+// The data is kept until the reply arrives so a re-issue is byte-identical;
+// writes of at most 64 KiB are recommended (wire spec).
 func (c *Client) Write(h Handle, off int64, b []byte) error {
+	if err := c.checkHandle(h); err != nil {
+		return err
+	}
 	hdr := make([]byte, 20)
 	hdr[0] = byte(udpfs.MsgWriteReq)
 	le.PutUint32(hdr[4:], uint32(h))

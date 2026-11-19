@@ -34,8 +34,19 @@ type Config struct {
 	// streaming, the rest queued behind it so the next starts at once);
 	// default 2.
 	QueuedReplies int
-	Verbose       bool
+	// MaxSessions caps live sessions; a HELLO for a new session beyond it
+	// evicts the session idle longest. Default 32.
+	MaxSessions int
+	Verbose     bool
 }
+
+// FIFO bounds per session: past either, the dispatcher stops pulling from
+// the transport, whose Incoming queue then fills and drops new requests
+// un-ACKed (the client retransmits) instead of the server buffering them.
+const (
+	maxQueuedRequests = 64
+	maxQueuedBytes    = 8 << 20
+)
 
 // Stats are server-wide counters.
 type Stats struct {
@@ -46,10 +57,19 @@ type Stats struct {
 	DeadPeers     uint64 // replies abandoned to the dead-peer deadline
 	WriteDups     uint64 // re-issued mutating requests answered without re-executing
 	WritesApplied uint64 // writes applied to the file system
+	// ReissuesDropped counts re-issues not queued because the server still
+	// held the original request (its reply goes out once).
+	ReissuesDropped uint64
+	// MutatingOverlap counts mutating requests that arrived while another
+	// from the same session was queued or executing: the client broke R13
+	// (they still run, in arrival order).
+	MutatingOverlap uint64
+	Evicted         uint64 // sessions evicted by MaxSessions
 }
 
 type counters struct {
 	resets, rebinds, resumes, deadPeers, writeDups, writesApplied atomic.Uint64
+	reissuesDropped, mutatingOverlap, evicted                     atomic.Uint64
 }
 
 // Server is a v2 UDPFS server.
@@ -90,6 +110,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.QueuedReplies <= 0 {
 		cfg.QueuedReplies = 2
+	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 32
 	}
 	s := &Server{
 		cfg:     cfg,
@@ -145,6 +168,10 @@ func (s *Server) Stats() Stats {
 		DeadPeers:     s.stats.deadPeers.Load(),
 		WriteDups:     s.stats.writeDups.Load(),
 		WritesApplied: s.stats.writesApplied.Load(),
+
+		ReissuesDropped: s.stats.reissuesDropped.Load(),
+		MutatingOverlap: s.stats.mutatingOverlap.Load(),
+		Evicted:         s.stats.evicted.Load(),
 	}
 }
 
@@ -163,7 +190,7 @@ func (s *Server) Close() {
 		s.mu.Unlock()
 		for _, p := range peers {
 			p.close()
-			s.closeOwned(p.id)
+			s.releasePeer(p)
 		}
 		s.wg.Wait()
 	})
@@ -216,7 +243,7 @@ func (s *Server) onPacket(b []byte, addr *net.UDPAddr) {
 }
 
 // onHello creates, resumes or rebinds a session (see the wire spec,
-// "Transport rules").
+// "Transport rules" and "UDPFS over v2").
 func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 	if h.ServiceID != udprdma2.ServiceID || h.Version != udprdma2.Version {
 		return
@@ -228,17 +255,29 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		return
 	}
 	a := *addr
+	var evict *peer
 	s.mu.Lock()
 	pr, existed := s.peers[h.SessionID]
 	if !existed {
+		if len(s.peers) >= s.cfg.MaxSessions {
+			evict = s.oldestLocked()
+			s.dropLocked(evict)
+		}
 		pr = s.newPeer(h.SessionID, &a, h.Epoch, p)
 		s.peers[h.SessionID] = pr
 		s.byAddr[a.String()] = pr
+		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
 		if s.cfg.Verbose {
 			log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
 		}
 	} else {
+		// Epochs only move forward (serial arithmetic, half window 128):
+		// a delayed HELLO from an older epoch is ignored, not answered.
+		if !pr.hello(h.Epoch, p) {
+			s.mu.Unlock()
+			return
+		}
 		old := pr.addr.Load()
 		if old.String() != a.String() {
 			if s.byAddr[old.String()] == pr {
@@ -249,11 +288,18 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 			log.Printf("udpfsd2: session %08x rebound %s -> %s", h.SessionID, old, &a)
 		}
 		s.byAddr[a.String()] = pr
+		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
 		s.stats.resumes.Add(1)
-		pr.hello(h.Epoch, p)
 	}
-	pr.lastRx.Store(time.Now().UnixNano())
+	if evict != nil {
+		s.stats.evicted.Add(1)
+		log.Printf("udpfsd2: %d sessions, evicting idle session %08x", s.cfg.MaxSessions, evict.id)
+		evict.close()
+		s.releasePeer(evict)
+	}
+	// HELLO_ACK is padded to 14 + P like the probe, so its arrival proves
+	// the downlink carries P-byte payloads too.
 	ack := udprdma2.MarshalHello(udprdma2.Hello{
 		Ack:          true,
 		ServiceID:    udprdma2.ServiceID,
@@ -263,8 +309,30 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		Flags:        boolFlag(existed),
 		ServerWindow: udprdma2.MaxWindow,
 		Epoch:        h.Epoch,
+		PadLen:       uint32(p - 8),
 	})
 	s.data.WriteToUDP(ack, &a)
+}
+
+// oldestLocked returns the session idle longest. s.mu held.
+func (s *Server) oldestLocked() *peer {
+	var o *peer
+	for _, p := range s.peers {
+		if o == nil || p.lastRx.Load() < o.lastRx.Load() {
+			o = p
+		}
+	}
+	return o
+}
+
+// dropLocked removes p from the maps. s.mu held; the caller closes it.
+func (s *Server) dropLocked(p *peer) {
+	if s.peers[p.id] == p {
+		delete(s.peers, p.id)
+	}
+	if a := p.addr.Load(); s.byAddr[a.String()] == p {
+		delete(s.byAddr, a.String())
+	}
 }
 
 func boolFlag(b bool) uint16 {
@@ -290,20 +358,19 @@ func (s *Server) janitor() {
 		cutoff := time.Now().Add(-s.cfg.IdleTTL).UnixNano()
 		var idle []*peer
 		s.mu.Lock()
-		for id, p := range s.peers {
+		for _, p := range s.peers {
 			if p.lastRx.Load() < cutoff {
 				idle = append(idle, p)
-				delete(s.peers, id)
-				if a := p.addr.Load(); s.byAddr[a.String()] == p {
-					delete(s.byAddr, a.String())
-				}
 			}
+		}
+		for _, p := range idle {
+			s.dropLocked(p)
 		}
 		s.mu.Unlock()
 		for _, p := range idle {
 			log.Printf("udpfsd2: session %08x idle for %v, closing it and its handles", p.id, s.cfg.IdleTTL)
 			p.close()
-			s.closeOwned(p.id)
+			s.releasePeer(p)
 		}
 	}
 }

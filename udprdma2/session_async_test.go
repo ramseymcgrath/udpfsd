@@ -66,3 +66,19 @@ func TestSetMaxPayload(t *testing.T) {
 		t.Fatalf("clamp: %d", s.MaxPayload())
 	}
 }
+
+// CancelRecv fails the post and later DATA for that id is dropped un-ACKed.
+func TestCancelRecv(t *testing.T) {
+	s := NewSession(Config{}, func([]byte) error { return nil })
+	defer s.Close()
+	ch := s.PostRecv(5, make([]byte, 10), nil)
+	s.CancelRecv(5)
+	if r := <-ch; r.Err != ErrCanceled {
+		t.Fatalf("cancel: %+v", r)
+	}
+	s.OnPacket(MarshalData(Data{Seq: 1, RequestID: 5, Flags: FlagFIRST | FlagFIN, Payload: []byte{1}}))
+	if st := s.Stats(); st.DroppedUnposted != 1 {
+		t.Fatalf("DroppedUnposted = %d, want 1", st.DroppedUnposted)
+	}
+	s.CancelRecv(6) // no post: no-op
+}

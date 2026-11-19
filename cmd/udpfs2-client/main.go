@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math/rand"
 	"os"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 
 func main() {
 	server := flag.String("server", "127.0.0.1:62976", "server discovery address")
-	session := flag.Uint("session", 0, "session id (0 = random)")
 	chunk := flag.Int("chunk", 64<<10, "bytes per READ")
 	depth := flag.Int("depth", 4, "outstanding READs")
 	size := flag.Int64("size", 0, "bytes to read (0 = whole file)")
@@ -31,11 +29,9 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	sid := uint32(*session)
-	if sid == 0 {
-		sid = rand.Uint32()
-	}
-	c, err := udpfs2client.Dial(*server, sid, udpfs2client.Options{})
+	// A fresh random session id per run (wire spec: random per boot). A
+	// fixed id would take over another client's session and handles.
+	c, err := udpfs2client.Dial(*server, udpfs2client.NewSessionID(), udpfs2client.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}

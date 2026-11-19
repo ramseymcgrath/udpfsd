@@ -60,16 +60,30 @@ type dirHandle struct {
 
 func (d *dirHandle) Close() error { return nil }
 
+// slot maps an external handle (1..maxHandles; 0 is the block device) to
+// its table index. ok is false for anything out of range, so malformed
+// requests never index outside the table.
+func slot(handle int32) (int, bool) {
+	if handle < 1 || handle > maxHandles {
+		return 0, false
+	}
+	return int(handle - 1), true
+}
+
+// allocHandle takes the next free slot after the last one allocated
+// (round robin), so a just-closed handle number is not handed out again
+// at once and a stale number held by a client is unlikely to hit a newer
+// file.
 func (s *Backend) allocHandle(h handle) int32 {
 	s.Lock()
 	defer s.Unlock()
 	oldestHandle, oldestHandleTimestamp := 0, time.Now()
-	for i, handle := range s.handles {
-		// Try to find the first free handle
-		if handle == nil {
+	for n := 0; n < int(maxHandles); n++ {
+		i := (s.nextSlot + n) % int(maxHandles)
+		if s.handles[i] == nil {
 			s.handles[i] = h
 			s.lastUsed[i] = time.Now()
-
+			s.nextSlot = (i + 1) % int(maxHandles)
 			// Handle 0 is reserved for block device, so our external handles start with 1
 			return int32(i + 1)
 		}
@@ -87,29 +101,47 @@ func (s *Backend) allocHandle(h handle) int32 {
 		s.handles[oldestHandle].Close()
 		s.handles[oldestHandle] = h
 		s.lastUsed[oldestHandle] = time.Now()
+		s.nextSlot = (oldestHandle + 1) % int(maxHandles)
 		return int32(oldestHandle + 1)
 	}
 	log.Println("fs: no free handles left")
 	return -udpfs.EMFILE
 }
 
+// freeHandle closes handle. It reports false for a handle that is out of
+// range or not open.
 func (s *Backend) freeHandle(handle int32) bool {
 	if handle == udpfs.BlockDeviceHandle {
 		// Block device is opened for server lifetime
 		return true
 	}
+	i, ok := slot(handle)
+	if !ok {
+		return false
+	}
 	s.Lock()
 	defer s.Unlock()
-
-	// Handle 0 is reserved for block device, so our external handles start with 1
-	handle = handle - 1
-
-	if h := s.handles[handle]; h != nil {
+	if h := s.handles[i]; h != nil {
 		h.Close()
-		s.handles[handle] = nil
+		s.handles[i] = nil
 		return true
 	}
-	return true
+	return false
+}
+
+// IsOpen reports whether handle refers to an open file or directory (the
+// block device handle counts as open when a block device is configured).
+func (s *Backend) IsOpen(handle int32) bool {
+	if handle == udpfs.BlockDeviceHandle {
+		return s.bdHandle != nil
+	}
+	i, ok := slot(handle)
+	if !ok {
+		return false
+	}
+	s.Lock()
+	defer s.Unlock()
+	return s.handles[i] != nil
 }
 
 func (s *Backend) getFile(handle int32) *fileHandle {
@@ -123,21 +155,17 @@ func (s *Backend) getFile(handle int32) *fileHandle {
 		}
 		return s.bdHandle.fileHandle
 	}
-	s.Lock()
-	defer s.Unlock()
-
-	// Handle 0 is reserved for block device, so our external handles start with 1
-	handle = handle - 1
-
-	h := s.handles[handle]
-	if h == nil {
-		return nil
-	}
-	fh, ok := h.(*fileHandle)
+	i, ok := slot(handle)
 	if !ok {
 		return nil
 	}
-	s.lastUsed[handle] = time.Now()
+	s.Lock()
+	defer s.Unlock()
+	fh, ok := s.handles[i].(*fileHandle)
+	if !ok || fh == nil {
+		return nil
+	}
+	s.lastUsed[i] = time.Now()
 	return fh
 }
 
@@ -170,21 +198,17 @@ func (s *Backend) getFileState(hostPath string) (open bool, readOnly bool) {
 }
 
 func (s *Backend) getDir(handle int32) *dirHandle {
-	s.Lock()
-	defer s.Unlock()
-
-	// Handle 0 is reserved for block device, so our external handles start with 1
-	handle = handle - 1
-
-	h := s.handles[handle]
-	if h == nil {
-		return nil
-	}
-	dh, ok := h.(*dirHandle)
+	i, ok := slot(handle)
 	if !ok {
 		return nil
 	}
-	s.lastUsed[handle] = time.Now()
+	s.Lock()
+	defer s.Unlock()
+	dh, ok := s.handles[i].(*dirHandle)
+	if !ok || dh == nil {
+		return nil
+	}
+	s.lastUsed[i] = time.Now()
 	return dh
 }
 

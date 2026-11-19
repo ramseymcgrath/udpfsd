@@ -28,8 +28,40 @@ func splitReply(b []byte, fixed int) reply {
 	return reply{hdr: b[:fixed], data: b[fixed:]}
 }
 
+// errReply is the reply to request type t carrying a negative errno code.
+func errReply(t udpfs.MsgType, code int32) reply {
+	switch t {
+	case udpfs.MsgOpenReq:
+		return reply{hdr: udpfs.PackOpenReply(code, udpfs.StatInfo{})}
+	case udpfs.MsgCloseReq:
+		return reply{hdr: udpfs.PackCloseReply(code)}
+	case udpfs.MsgWriteReq, udpfs.MsgBwriteReq:
+		return reply{hdr: udpfs.PackWriteDone(code)}
+	case udpfs.MsgLseekReq:
+		return reply{hdr: udpfs.PackLseekReply(-1)}
+	case udpfs.MsgDreadReq:
+		return splitReply(udpfs.PackDreadReply(code, "", udpfs.StatInfo{}), 48)
+	case udpfs.MsgGetstatReq:
+		return reply{hdr: udpfs.PackGetstatReply(code, udpfs.StatInfo{})}
+	}
+	return reply{hdr: udpfs.PackResultReply(code)}
+}
+
+// msgType is the UDPFS type of a request (first byte of the app header, or
+// of the data for a client that sends everything in the data part).
+func msgType(hdr, data []byte) udpfs.MsgType {
+	if len(hdr) > 0 {
+		return udpfs.MsgType(hdr[0])
+	}
+	if len(data) > 0 {
+		return udpfs.MsgType(data[0])
+	}
+	return 0
+}
+
 // isMutating reports whether a request changes server state, so re-executing
-// a re-issued copy would be wrong. Their replies go in the dedupe ring.
+// a re-issued copy would be wrong. Their replies go in the dedupe ring, and
+// at most one may be outstanding per session (R13).
 // Offset READ/BREAD and GETSTAT are re-executed instead.
 func isMutating(t udpfs.MsgType, hdrLen int) bool {
 	switch t {
@@ -48,14 +80,17 @@ const (
 
 // handleEntry tracks a server-wide handle. Handle numbers are global (the
 // EE loader opens files and hands the handles to the in-game module, which
-// runs its own session), so any session may use any handle; the owner is
-// the session that used it last and is the one whose idle GC closes it.
+// runs its own session), so any session may use any handle. owners is
+// every session (peer) that opened or used the handle; idle GC of a peer
+// removes it from owners and the handle is closed only when no owner is
+// left. Keying by *peer (not session_id) keeps a GC'd session from closing
+// handles of a new session that reuses its session_id.
 type handleEntry struct {
-	path  string
-	flag  int
-	isDir bool
-	refs  int
-	owner uint32
+	path   string
+	flag   int
+	isDir  bool
+	refs   int
+	owners map[*peer]struct{}
 }
 
 type handleTable struct {
@@ -63,104 +98,147 @@ type handleTable struct {
 	m  map[int32]*handleEntry
 }
 
-func (t *handleTable) touch(h int32, owner uint32) {
-	t.mu.Lock()
-	if e := t.m[h]; e != nil {
-		e.owner = owner
+// use validates handle h for peer p and records p as an owner. Handle 0 is
+// the block device and always passes (the backend rejects it if there is
+// none); any other handle must have been opened through this server.
+func (t *handleTable) use(h int32, p *peer) bool {
+	if h == udpfs.BlockDeviceHandle {
+		return true
 	}
-	t.mu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.m[h]
+	if e == nil {
+		return false
+	}
+	e.owners[p] = struct{}{}
+	return true
 }
 
-// execute runs one request for session sid and builds its reply.
-func (s *Server) execute(sid uint32, hdr, data []byte) reply {
-	// Requests whose fixed part does not fit the app header (none today)
-	// or clients that put everything in the data part are both accepted:
-	// path-bearing requests are parsed from hdr+data.
-	full := hdr
-	if len(data) > 0 {
-		full = append(append(make([]byte, 0, len(hdr)+len(data)), hdr...), data...)
+// execute runs one request for peer p and builds its reply.
+func (s *Server) execute(p *peer, hdr, data []byte) reply {
+	t := msgType(hdr, data)
+	// fixed is the request struct. Path-bearing requests may spill the
+	// path into the data part, so those parse hdr+data as one buffer;
+	// WRITE/BWRITE data is never copied.
+	fixed := hdr
+	if len(fixed) == 0 {
+		fixed = data
 	}
-	if len(full) == 0 {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+	withPath := func() []byte {
+		if len(hdr) == 0 || len(data) == 0 {
+			return fixed
+		}
+		return append(append(make([]byte, 0, len(hdr)+len(data)), hdr...), data...)
 	}
 	fsys := s.cfg.FS
-	switch udpfs.MsgType(full[0]) {
+	handle := func(at int) (int32, bool) {
+		if len(fixed) < at+4 {
+			return 0, false
+		}
+		h := int32(le.Uint32(fixed[at:]))
+		return h, s.handles.use(h, p)
+	}
+	switch t {
 	case udpfs.MsgOpenReq:
-		return s.handleOpen(sid, full)
+		return s.handleOpen(p, withPath())
 	case udpfs.MsgCloseReq:
-		if len(full) < 8 {
-			return reply{hdr: udpfs.PackCloseReply(-udpfs.EINVAL)}
+		if len(fixed) < 8 {
+			return errReply(t, -udpfs.EINVAL)
 		}
-		return reply{hdr: udpfs.PackCloseReply(s.closeHandle(int32(le.Uint32(full[4:]))))}
+		return reply{hdr: udpfs.PackCloseReply(s.closeHandle(int32(le.Uint32(fixed[4:]))))}
 	case udpfs.MsgReadReq:
-		return s.handleRead(sid, hdr, full)
-	case udpfs.MsgWriteReq:
-		return s.handleWrite(sid, hdr, data)
-	case udpfs.MsgBreadReq:
-		if len(full) < 16 {
-			return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+		if len(fixed) < 12 {
+			return errReply(t, -udpfs.EINVAL)
 		}
-		count := int(le.Uint16(full[2:]))
-		h := int32(le.Uint32(full[4:]))
-		sector := int64(le.Uint32(full[12:]))<<32 | int64(le.Uint32(full[8:]))
-		s.handles.touch(h, sid)
-		return s.readAt(h, sector*int64(fsys.SectorSize(h)), count*fsys.SectorSize(h))
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
+		}
+		return s.handleRead(h, hdr, fixed)
+	case udpfs.MsgWriteReq:
+		if len(hdr) < 12 {
+			return errReply(t, -udpfs.EINVAL)
+		}
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
+		}
+		return s.handleWrite(h, hdr, data)
+	case udpfs.MsgBreadReq:
+		if len(fixed) < 16 {
+			return errReply(t, -udpfs.EINVAL)
+		}
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
+		}
+		count := int(le.Uint16(fixed[2:]))
+		sector := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
+		ss := fsys.SectorSize(h)
+		return s.readAt(h, sector*int64(ss), count*ss)
 	case udpfs.MsgBwriteReq:
 		if len(hdr) < 16 {
-			return reply{hdr: udpfs.PackWriteDone(-udpfs.EINVAL)}
+			return errReply(t, -udpfs.EINVAL)
+		}
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
 		}
 		count := int(le.Uint16(hdr[2:]))
-		h := int32(le.Uint32(hdr[4:]))
 		sector := int64(le.Uint32(hdr[12:]))<<32 | int64(le.Uint32(hdr[8:]))
 		ss := fsys.SectorSize(h)
 		if count*ss != len(data) {
-			return reply{hdr: udpfs.PackWriteDone(-udpfs.EINVAL)}
+			return errReply(t, -udpfs.EINVAL)
 		}
-		s.handles.touch(h, sid)
 		return s.writeAt(h, sector*int64(ss), data)
 	case udpfs.MsgLseekReq:
-		if len(full) < 16 {
-			return reply{hdr: udpfs.PackLseekReply(-1)}
+		if len(fixed) < 16 {
+			return errReply(t, -udpfs.EINVAL)
 		}
-		h := int32(le.Uint32(full[4:]))
-		off := int64(le.Uint32(full[12:]))<<32 | int64(le.Uint32(full[8:]))
-		s.handles.touch(h, sid)
-		pos, err := fsys.Lseek(h, off, int(full[1]))
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
+		}
+		off := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
+		pos, err := fsys.Lseek(h, off, int(fixed[1]))
 		if err != nil {
-			return reply{hdr: udpfs.PackLseekReply(-1)}
+			return errReply(t, -udpfs.EIO)
 		}
 		return reply{hdr: udpfs.PackLseekReply(pos)}
 	case udpfs.MsgDreadReq:
-		if len(full) < 8 {
-			return splitReply(udpfs.PackDreadReply(-udpfs.EINVAL, "", udpfs.StatInfo{}), 48)
+		if len(fixed) < 8 {
+			return errReply(t, -udpfs.EINVAL)
 		}
-		h := int32(le.Uint32(full[4:]))
-		s.handles.touch(h, sid)
+		h, ok := handle(4)
+		if !ok {
+			return errReply(t, -udpfs.EBADF)
+		}
 		ok, name, st, err := fsys.Dread(h)
 		switch {
 		case err != nil:
-			return splitReply(udpfs.PackDreadReply(-udpfs.ErrnoOf(err), "", udpfs.StatInfo{}), 48)
+			return errReply(t, -udpfs.ErrnoOf(err))
 		case !ok:
 			return splitReply(udpfs.PackDreadReply(0, "", udpfs.StatInfo{}), 48)
 		}
 		return splitReply(udpfs.PackDreadReply(1, name, st), 48)
 	case udpfs.MsgGetstatReq:
-		path, ok := pathAt(full, 4)
+		path, ok := pathAt(withPath(), 4)
 		if !ok {
-			return reply{hdr: udpfs.PackGetstatReply(-udpfs.EINVAL, udpfs.StatInfo{})}
+			return errReply(t, -udpfs.EINVAL)
 		}
 		st, err := fsys.Getstat(path)
 		if err != nil {
-			return reply{hdr: udpfs.PackGetstatReply(-udpfs.ErrnoOf(err), udpfs.StatInfo{})}
+			return errReply(t, -udpfs.ErrnoOf(err))
 		}
 		return reply{hdr: udpfs.PackGetstatReply(0, st)}
 	case udpfs.MsgMkdirReq, udpfs.MsgRemoveReq, udpfs.MsgRmdirReq:
-		path, ok := pathAt(full, 4)
+		path, ok := pathAt(withPath(), 4)
 		if !ok {
-			return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+			return errReply(t, -udpfs.EINVAL)
 		}
 		var err error
-		switch udpfs.MsgType(full[0]) {
+		switch t {
 		case udpfs.MsgMkdirReq:
 			err = fsys.Mkdir(path)
 		case udpfs.MsgRemoveReq:
@@ -169,11 +247,11 @@ func (s *Server) execute(sid uint32, hdr, data []byte) reply {
 			err = fsys.Rmdir(path)
 		}
 		if err != nil {
-			return reply{hdr: udpfs.PackResultReply(-udpfs.ErrnoOf(err))}
+			return errReply(t, -udpfs.ErrnoOf(err))
 		}
 		return reply{hdr: udpfs.PackResultReply(0)}
 	}
-	return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+	return errReply(t, -udpfs.EINVAL)
 }
 
 func pathAt(b []byte, at int) (string, bool) {
@@ -187,9 +265,9 @@ func pathAt(b []byte, at int) (string, bool) {
 	return string(p), true
 }
 
-func (s *Server) handleOpen(sid uint32, full []byte) reply {
+func (s *Server) handleOpen(p *peer, full []byte) reply {
 	if len(full) < 8 {
-		return reply{hdr: udpfs.PackOpenReply(-udpfs.EINVAL, udpfs.StatInfo{})}
+		return errReply(udpfs.MsgOpenReq, -udpfs.EINVAL)
 	}
 	path, _ := pathAt(full, 8)
 	isDir := full[1] != 0
@@ -203,9 +281,9 @@ func (s *Server) handleOpen(sid uint32, full []byte) reply {
 		// while the old session still holds it open for writing.
 		t.mu.Lock()
 		for h, e := range t.m {
-			if !e.isDir && e.path == path && e.flag == flag && e.owner != sid {
+			if _, mine := e.owners[p]; !e.isDir && e.path == path && e.flag == flag && !mine {
 				e.refs++
-				e.owner = sid
+				e.owners[p] = struct{}{}
 				t.mu.Unlock()
 				st, _ := s.cfg.FS.Getstat(path)
 				return reply{hdr: udpfs.PackOpenReply(h, st)}
@@ -219,26 +297,32 @@ func (s *Server) handleOpen(sid uint32, full []byte) reply {
 	}
 	if h > udpfs.BlockDeviceHandle {
 		t.mu.Lock()
-		t.m[h] = &handleEntry{path: path, flag: flag, isDir: isDir, refs: 1, owner: sid}
+		t.m[h] = &handleEntry{path: path, flag: flag, isDir: isDir, refs: 1, owners: map[*peer]struct{}{p: {}}}
 		t.mu.Unlock()
 	}
 	return reply{hdr: udpfs.PackOpenReply(h, st)}
 }
 
+// closeHandle handles CLOSE: the handle is closed when its last open is.
+// A handle this server does not know is -EBADF (never passed to the FS,
+// which may have reused the slot for another file).
 func (s *Server) closeHandle(h int32) int32 {
 	if h == udpfs.BlockDeviceHandle {
 		return 0
 	}
 	t := &s.handles
 	t.mu.Lock()
-	if e := t.m[h]; e != nil {
-		e.refs--
-		if e.refs > 0 {
-			t.mu.Unlock()
-			return 0
-		}
-		delete(t.m, h)
+	e := t.m[h]
+	if e == nil {
+		t.mu.Unlock()
+		return -udpfs.EBADF
 	}
+	e.refs--
+	if e.refs > 0 {
+		t.mu.Unlock()
+		return 0
+	}
+	delete(t.m, h)
 	t.mu.Unlock()
 	if err := s.cfg.FS.Close(h); err != nil {
 		return -udpfs.ErrnoOf(err)
@@ -246,13 +330,18 @@ func (s *Server) closeHandle(h int32) int32 {
 	return 0
 }
 
-// closeOwned closes every handle whose owner is sid (session idle GC).
-func (s *Server) closeOwned(sid uint32) {
+// releasePeer removes p from every handle's owners (session idle GC) and
+// closes the handles nobody else owns.
+func (s *Server) releasePeer(p *peer) {
 	t := &s.handles
 	var hs []int32
 	t.mu.Lock()
 	for h, e := range t.m {
-		if e.owner == sid {
+		if _, ok := e.owners[p]; !ok {
+			continue
+		}
+		delete(e.owners, p)
+		if len(e.owners) == 0 {
 			hs = append(hs, h)
 			delete(t.m, h)
 		}
@@ -263,56 +352,46 @@ func (s *Server) closeOwned(sid uint32) {
 	}
 }
 
-func (s *Server) handleRead(sid uint32, hdr, full []byte) reply {
-	if len(full) < 12 {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
-	}
-	h := int32(le.Uint32(full[4:]))
-	size := le.Uint32(full[8:])
-	s.handles.touch(h, sid)
+func (s *Server) handleRead(h int32, hdr, fixed []byte) reply {
+	size := le.Uint32(fixed[8:])
 	if len(hdr) >= readReqV2Len {
 		off := int64(le.Uint64(hdr[12:]))
 		return s.readAt(h, off, int(min(size, MaxRead+1)))
 	}
 	// Legacy READ at the handle's file position.
 	if size > MaxRead {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+		return errReply(udpfs.MsgReadReq, -udpfs.EINVAL)
 	}
 	buf := make([]byte, size)
 	n, b, err := s.cfg.FS.Read(h, size, buf)
 	if err != nil {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.ErrnoOf(err))}
+		return errReply(udpfs.MsgReadReq, -udpfs.ErrnoOf(err))
 	}
 	return reply{hdr: udpfs.PackResultReply(int32(n)), data: b[:n]}
 }
 
 func (s *Server) readAt(h int32, off int64, n int) reply {
 	if n < 0 || n > MaxRead || off < 0 {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.EINVAL)}
+		return errReply(udpfs.MsgReadReq, -udpfs.EINVAL)
 	}
 	buf := make([]byte, n)
 	got, err := s.cfg.FS.ReadAt(h, off, buf)
 	if err != nil {
-		return reply{hdr: udpfs.PackResultReply(-udpfs.ErrnoOf(err))}
+		return errReply(udpfs.MsgReadReq, -udpfs.ErrnoOf(err))
 	}
 	return reply{hdr: udpfs.PackResultReply(int32(got)), data: buf[:got]}
 }
 
-func (s *Server) handleWrite(sid uint32, hdr, data []byte) reply {
-	if len(hdr) < 12 {
-		return reply{hdr: udpfs.PackWriteDone(-udpfs.EINVAL)}
-	}
-	h := int32(le.Uint32(hdr[4:]))
+func (s *Server) handleWrite(h int32, hdr, data []byte) reply {
 	if int(le.Uint32(hdr[8:])) != len(data) {
-		return reply{hdr: udpfs.PackWriteDone(-udpfs.EINVAL)}
+		return errReply(udpfs.MsgWriteReq, -udpfs.EINVAL)
 	}
-	s.handles.touch(h, sid)
 	if len(hdr) >= writeReqV2Len {
 		return s.writeAt(h, int64(le.Uint64(hdr[12:])), data)
 	}
 	n, err := s.cfg.FS.WriteCur(h, data)
 	if err != nil {
-		return reply{hdr: udpfs.PackWriteDone(-udpfs.ErrnoOf(err))}
+		return errReply(udpfs.MsgWriteReq, -udpfs.ErrnoOf(err))
 	}
 	s.stats.writesApplied.Add(1)
 	return reply{hdr: udpfs.PackWriteDone(int32(n))}
@@ -320,11 +399,11 @@ func (s *Server) handleWrite(sid uint32, hdr, data []byte) reply {
 
 func (s *Server) writeAt(h int32, off int64, data []byte) reply {
 	if off < 0 {
-		return reply{hdr: udpfs.PackWriteDone(-udpfs.EINVAL)}
+		return errReply(udpfs.MsgWriteReq, -udpfs.EINVAL)
 	}
 	n, err := s.cfg.FS.WriteAt(h, off, data)
 	if err != nil {
-		return reply{hdr: udpfs.PackWriteDone(-udpfs.ErrnoOf(err))}
+		return errReply(udpfs.MsgWriteReq, -udpfs.ErrnoOf(err))
 	}
 	s.stats.writesApplied.Add(1)
 	return reply{hdr: udpfs.PackWriteDone(int32(n))}

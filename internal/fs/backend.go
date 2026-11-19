@@ -21,6 +21,7 @@ type Backend struct {
 	// Handles
 	lastUsed [maxHandles]time.Time // Last used timestamp for every handle
 	handles  [maxHandles]handle    // Handle
+	nextSlot int                   // round-robin allocation cursor
 	bdHandle *blockDeviceHandle
 
 	// Device data
@@ -136,6 +137,6 @@ func NewBackend(opts ...BackendOptFunc) (*Backend, error) {
 
 func (s *Backend) Shutdown() {
 	for fd := range s.handles {
-		s.freeHandle(int32(fd))
+		s.freeHandle(int32(fd + 1))
 	}
 }

@@ -62,6 +62,7 @@ var (
 	ErrTooLarge    = errors.New("udprdma2: message data exceeds MaxMessage")
 	ErrBadRequest  = errors.New("udprdma2: request_id exceeds 24 bits")
 	ErrReplaced    = errors.New("udprdma2: posted buffer replaced by a newer PostRecv")
+	ErrCanceled    = errors.New("udprdma2: posted buffer canceled")
 )
 
 // CongestionControl decides the sending window and pacing rate. The Session
@@ -388,6 +389,18 @@ func (s *Session) PostRecv(requestID uint32, buf []byte, appHdr []byte) <-chan R
 	m.resetProgress()
 	s.posts[requestID] = m
 	return ch
+}
+
+// CancelRecv withdraws the post for requestID, if any: its channel receives
+// ErrCanceled and later DATA for requestID is treated as unposted. Used
+// when a request is abandoned (e.g. the server lost the session).
+func (s *Session) CancelRecv(requestID uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.posts[requestID]; m != nil {
+		m.ch <- RecvResult{Err: ErrCanceled}
+		delete(s.posts, requestID)
+	}
 }
 
 // Reset clears sequence state in both directions and adopts epoch, as on

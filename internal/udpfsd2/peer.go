@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"log"
 	"net"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,10 +68,13 @@ type peer struct {
 	gen      uint64 // bumped by every HELLO that resets the session
 	dead     bool   // a reply hit ErrDeadPeer since the last reset
 	fifo     []*req
+	fifoB    int             // request bytes in fifo
+	mutating int             // mutating requests queued or executing (R13)
 	pending  map[uint32]*req // queued, executing or sending
 	ring     [dedupeRing]ringEntry
 	ringNext int
 	wake     chan struct{}
+	space    chan struct{} // signalled when the FIFO shrinks
 	slots    chan struct{} // replies handed to the transport (QueuedReplies)
 }
 
@@ -82,6 +86,7 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 		gen:     1,
 		pending: map[uint32]*req{},
 		wake:    make(chan struct{}, 1),
+		space:   make(chan struct{}, 1),
 		slots:   make(chan struct{}, s.cfg.QueuedReplies),
 	}
 	p.addr.Store(addr)
@@ -102,21 +107,23 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 	return p
 }
 
-// hello handles a HELLO for this existing session. A HELLO carrying the
-// current epoch is a retransmission (the client has not seen our
-// HELLO_ACK yet): it is only re-acknowledged. A new epoch resets the
-// transport, failing in-flight replies with ErrReset; the client re-issues
-// its outstanding requests in the new epoch.
-func (p *peer) hello(epoch uint8, maxPayload int) {
+// hello handles a HELLO for this existing session and reports whether to
+// answer it. Epochs move forward only: one 1..127 ahead (serial
+// arithmetic) resets the transport, failing in-flight replies with
+// ErrReset (the client re-issues its outstanding requests); the current
+// epoch is a retransmission or another MTU probe and is only re-answered;
+// anything else is a delayed HELLO from an older epoch and is ignored.
+// The payload is the one of the most recent HELLO answered, which is the
+// probe the client settles on.
+func (p *peer) hello(epoch uint8, maxPayload int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if epoch == p.epoch {
-		// Same epoch: a retransmitted HELLO or another MTU probe of the
-		// same exchange; the client uses the largest answered probe.
-		if maxPayload > p.sess.MaxPayload() {
-			p.sess.SetMaxPayload(maxPayload)
-		}
-		return
+	switch d := epoch - p.epoch; {
+	case d == 0:
+		p.sess.SetMaxPayload(maxPayload)
+		return true
+	case d >= 128:
+		return false
 	}
 	p.sess.SetMaxPayload(maxPayload)
 	p.epoch = epoch
@@ -124,6 +131,7 @@ func (p *peer) hello(epoch uint8, maxPayload int) {
 	p.dead = false
 	p.sess.Reset(epoch)
 	p.srv.stats.resets.Add(1)
+	return true
 }
 
 func (p *peer) close() {
@@ -138,6 +146,16 @@ func (p *peer) close() {
 func (p *peer) dispatch() {
 	defer p.wg.Done()
 	for {
+		// Bounded FIFO: while full, leave requests in the transport.
+		for p.full() {
+			select {
+			case <-p.space:
+			case <-p.sess.Done():
+				return
+			case <-p.ctx.Done():
+				return
+			}
+		}
 		var m udprdma2.Message
 		select {
 		case m = <-p.sess.Incoming():
@@ -151,13 +169,14 @@ func (p *peer) dispatch() {
 	}
 }
 
+func (p *peer) full() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.fifo) >= maxQueuedRequests || p.fifoB >= maxQueuedBytes
+}
+
 func (p *peer) enqueue(m udprdma2.Message) {
-	var t udpfs.MsgType
-	if len(m.AppHdr) > 0 {
-		t = udpfs.MsgType(m.AppHdr[0])
-	} else if len(m.Data) > 0 {
-		t = udpfs.MsgType(m.Data[0])
-	}
+	t := msgType(m.AppHdr, m.Data)
 	r := &req{
 		id:       m.RequestID,
 		fp:       fingerprint(m.AppHdr, m.Data),
@@ -177,6 +196,7 @@ func (p *peer) enqueue(m udprdma2.Message) {
 		if old.mutating {
 			p.srv.stats.writeDups.Add(1)
 		}
+		p.srv.stats.reissuesDropped.Add(1)
 		return
 	}
 	if r.mutating {
@@ -190,16 +210,22 @@ func (p *peer) enqueue(m udprdma2.Message) {
 			}
 		}
 	}
+	if r.mutating && r.rep == nil {
+		if p.mutating > 0 {
+			p.srv.stats.mutatingOverlap.Add(1)
+		}
+		p.mutating++
+	}
 	p.pending[r.id] = r
 	p.fifo = append(p.fifo, r)
+	p.fifoB += len(r.hdr) + len(r.data)
 	select {
 	case p.wake <- struct{}{}:
 	default:
 	}
 }
 
-// work executes requests in arrival order (writes are applied in request
-// order) and queues each reply on the transport without waiting for the
+// work executes requests in arrival order and queues each reply on the transport without waiting for the
 // previous reply's ACKs, up to QueuedReplies at once, so replies stream
 // back to back.
 func (p *peer) work() {
@@ -216,18 +242,30 @@ func (p *peer) work() {
 		}
 		if r.rep == nil {
 			t0 := time.Now()
-			rep := p.srv.execute(p.id, r.hdr, r.data)
+			rep := p.run(r)
 			r.rep = &rep
 			if p.srv.cfg.Verbose {
 				log.Printf("udpfsd2: session %08x req %d type 0x%02x: %v", p.id, r.id, firstByte(r.hdr), time.Since(t0))
 			}
 			if r.mutating {
-				p.remember(r)
+				p.remember(r) // also ends its R13 "outstanding" span
 			}
 		}
 		r.hdr, r.data = nil, nil // request bytes no longer needed
 		p.send(r)
 	}
+}
+
+// run executes r, turning a panic (a malformed request hitting a bug) into
+// an -EIO reply instead of taking the server down.
+func (p *peer) run(r *req) (rep reply) {
+	defer func() {
+		if e := recover(); e != nil {
+			log.Printf("udpfsd2: session %08x req %d type 0x%02x panicked: %v\n%s", p.id, r.id, firstByte(r.hdr), e, debug.Stack())
+			rep = errReply(msgType(r.hdr, r.data), -udpfs.EIO)
+		}
+	}()
+	return p.srv.execute(p, r.hdr, r.data)
 }
 
 func firstByte(b []byte) byte {
@@ -244,7 +282,12 @@ func (p *peer) next() *req {
 			r := p.fifo[0]
 			p.fifo[0] = nil
 			p.fifo = p.fifo[1:]
+			p.fifoB -= len(r.hdr) + len(r.data)
 			p.mu.Unlock()
+			select {
+			case p.space <- struct{}{}:
+			default:
+			}
 			return r
 		}
 		p.mu.Unlock()
@@ -260,6 +303,7 @@ func (p *peer) remember(r *req) {
 	p.mu.Lock()
 	p.ring[p.ringNext] = ringEntry{valid: true, id: r.id, fp: r.fp, rep: *r.rep}
 	p.ringNext = (p.ringNext + 1) % dedupeRing
+	p.mutating--
 	p.mu.Unlock()
 }
 

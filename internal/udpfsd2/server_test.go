@@ -30,9 +30,11 @@ const (
 type countingFS struct {
 	*fs.Backend
 	writes     atomic.Int64
-	slowSuffix string
-	slowFor    time.Duration
-	names      sync.Map // handle -> path
+	slowSuffix atomic.Pointer[string]
+	slowFor    atomic.Int64 // ns
+	slowWrite  atomic.Int64 // ns
+	panicAt    atomic.Int64 // ReadAt at this offset panics (0 = never)
+	names      sync.Map     // handle -> path
 }
 
 func (c *countingFS) Open(path string, flag int, isDir bool) (int32, udpfs.StatInfo, error) {
@@ -44,15 +46,19 @@ func (c *countingFS) Open(path string, flag int, isDir bool) (int32, udpfs.StatI
 }
 
 func (c *countingFS) ReadAt(h int32, off int64, buf []byte) (int, error) {
-	if c.slowSuffix != "" {
-		if p, ok := c.names.Load(h); ok && strings.HasSuffix(p.(string), c.slowSuffix) {
-			time.Sleep(c.slowFor)
+	if at := c.panicAt.Load(); at != 0 && off == at {
+		panic("injected ReadAt panic")
+	}
+	if suf := c.slowSuffix.Load(); suf != nil {
+		if p, ok := c.names.Load(h); ok && strings.HasSuffix(p.(string), *suf) {
+			time.Sleep(time.Duration(c.slowFor.Load()))
 		}
 	}
 	return c.Backend.ReadAt(h, off, buf)
 }
 
 func (c *countingFS) WriteAt(h int32, off int64, b []byte) (int, error) {
+	time.Sleep(time.Duration(c.slowWrite.Load()))
 	c.writes.Add(1)
 	return c.Backend.WriteAt(h, off, b)
 }
@@ -285,11 +291,11 @@ func TestWriteExactlyOnce(t *testing.T) {
 	if e.srv.Stats().Rebinds != 1 {
 		t.Fatalf("server rebinds = %d, want 1", e.srv.Stats().Rebinds)
 	}
-	resets := e.srv.Stats().Resets
+	resets, resumes := e.srv.Stats().Resets, e.srv.Stats().Resumes
 	if err := c.RepeatHello(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "server handled the duplicate HELLO", 3*time.Second, func() bool { return e.srv.Stats().Resumes > resumes })
 	if got := e.srv.Stats().Resets; got != resets {
 		t.Fatalf("duplicate HELLO (same epoch) reset the session: %d -> %d", resets, got)
 	}
@@ -371,7 +377,9 @@ func TestRebindResume(t *testing.T) {
 
 func TestTwoSessionsIsolated(t *testing.T) {
 	e := newEnv(t, Config{})
-	e.fs.slowSuffix, e.fs.slowFor = ".cso.iso", 300*time.Millisecond
+	suf := ".cso.iso"
+	e.fs.slowSuffix.Store(&suf)
+	e.fs.slowFor.Store(int64(300 * time.Millisecond))
 	cso, err := os.ReadFile("../fs/compression/test/test.cso")
 	if err != nil {
 		t.Fatal(err)
@@ -473,14 +481,21 @@ func TestSessionIdleGC(t *testing.T) {
 	e := newEnv(t, Config{IdleTTL: 300 * time.Millisecond})
 	e.file(t, "a.bin", []byte("hello"))
 	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1007, udpfs2client.Options{})
-	if _, err := c.Open("a.bin", oRDWR); err != nil {
+	h, err := c.Open("a.bin", oRDWR)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if e.srv.Stats().Sessions != 1 {
-		t.Fatal("no session")
+	if e.srv.Stats().Sessions != 1 || !e.fs.IsOpen(int32(h)) {
+		t.Fatal("no session or handle not open")
 	}
 	c.Close()
 	waitFor(t, "session GC", 3*time.Second, func() bool { return e.srv.Stats().Sessions == 0 })
+	e.srv.handles.mu.Lock()
+	n := len(e.srv.handles.m)
+	e.srv.handles.mu.Unlock()
+	if n != 0 || e.fs.IsOpen(int32(h)) {
+		t.Fatalf("after GC: %d handle-table entries, FS slot %d open=%v", n, h, e.fs.IsOpen(int32(h)))
+	}
 	// The handle was closed with the session: the file opens for writing again.
 	c2 := dial(t, e.srv.DiscoveryAddr().String(), 0x1008, udpfs2client.Options{})
 	if _, err := c2.Open("a.bin", oRDWR); err != nil {
@@ -497,6 +512,7 @@ func TestHelloProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	var lastLen int
 	hello := func(p uint16, pad uint32, epoch uint8) *udprdma2.Hello {
 		b := udprdma2.MarshalHello(udprdma2.Hello{ServiceID: udprdma2.ServiceID, Version: udprdma2.Version,
 			SessionID: 0xABCD, MaxPayload: p, Epoch: epoch, PadLen: pad})
@@ -512,6 +528,7 @@ func TestHelloProbe(t *testing.T) {
 			t.Fatalf("reply type %d err %v", typ, err)
 		}
 		h := v.(udprdma2.Hello)
+		lastLen = n
 		return &h
 	}
 	if h := hello(1408, 1400, 1); h != nil {
@@ -524,6 +541,9 @@ func TestHelloProbe(t *testing.T) {
 	if h == nil || h.MaxPayload != 1280 || h.Epoch != 1 || h.SessionID != 0xABCD || h.Flags&1 != 0 {
 		t.Fatalf("1280 probe: %+v", h)
 	}
+	if lastLen < udprdma2.DataHdrLen+1280 {
+		t.Fatalf("HELLO_ACK not padded to the probe: %d bytes", lastLen)
+	}
 	h = hello(1152, 1144, 2)
 	if h == nil || h.MaxPayload != 1152 || h.Flags&1 != 1 {
 		t.Fatalf("1152 probe on existing session: %+v", h)
@@ -531,13 +551,54 @@ func TestHelloProbe(t *testing.T) {
 	if h := hello(1152, 1144, 2); h == nil || h.Epoch != 2 {
 		t.Fatal("repeated HELLO not re-acknowledged")
 	}
-	// Probes of one exchange (same epoch) leave the largest answered size.
-	hello(1280, 1272, 3)
+	payload := func() int {
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		return e.srv.peers[0xABCD].sess.MaxPayload()
+	}
+	// The payload is that of the most recent HELLO answered in the epoch.
 	hello(1152, 1144, 3)
-	e.srv.mu.Lock()
-	pr := e.srv.peers[0xABCD]
-	e.srv.mu.Unlock()
-	if got := pr.sess.MaxPayload(); got != 1280 {
+	hello(1280, 1272, 3)
+	if got := payload(); got != 1280 {
+		t.Fatalf("payload after probes 1152,1280 in one epoch: %d", got)
+	}
+	hello(1152, 1144, 3)
+	if got := payload(); got != 1152 {
 		t.Fatalf("payload after probes 1280,1152 in one epoch: %d", got)
+	}
+	// Older epochs (serial arithmetic) are ignored: not answered, no reset.
+	resets := e.srv.Stats().Resets
+	if h := hello(1280, 1272, 2); h != nil {
+		t.Fatal("older-epoch HELLO answered")
+	}
+	if h := hello(1280, 1272, 3+128); h != nil {
+		t.Fatal("HELLO 128 epochs ahead answered")
+	}
+	if e.srv.Stats().Resets != resets || payload() != 1152 {
+		t.Fatal("ignored HELLO changed the session")
+	}
+	if h := hello(1280, 1272, 3+127); h == nil {
+		t.Fatal("HELLO 127 epochs ahead not answered")
+	}
+}
+
+// The client probes 1408, 1280, 1152 and agrees with the server on the
+// payload the server can carry.
+func TestClientProbeAgrees(t *testing.T) {
+	e := newEnv(t, Config{MaxPayload: 1280})
+	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1010, udpfs2client.Options{HelloInterval: 50 * time.Millisecond})
+	e.file(t, "f.bin", randBytes(9, 300000))
+	h, err := c.Open("f.bin", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.Read(h, 0, 300000); err != nil || len(b) != 300000 {
+		t.Fatalf("read: %v", err)
+	}
+	e.srv.mu.Lock()
+	got := e.srv.peers[0x1010].sess.MaxPayload()
+	e.srv.mu.Unlock()
+	if got != 1280 {
+		t.Fatalf("server payload %d, want 1280", got)
 	}
 }
