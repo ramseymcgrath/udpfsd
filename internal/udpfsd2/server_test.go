@@ -602,3 +602,64 @@ func TestClientProbeAgrees(t *testing.T) {
 		t.Fatalf("server payload %d, want 1280", got)
 	}
 }
+
+// R20: a duplicate of the HELLO that created or last reset the session
+// echoes that HELLO's resumed flag. After a server restart the client's
+// resume HELLO (epoch E) creates a new session (resumed = 0); its second
+// copy (unicast + broadcast, or the 300 ms repeat) must still say 0, or a
+// client whose first HELLO_ACK was lost re-issues requests with stale
+// handles.
+func TestHelloDuplicateEchoesResumed(t *testing.T) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	hello := func(srv *Server, epoch uint8) *udprdma2.Hello {
+		t.Helper()
+		b := udprdma2.MarshalHello(udprdma2.Hello{ServiceID: udprdma2.ServiceID, Version: udprdma2.Version,
+			SessionID: 0x5EED, MaxPayload: 1280, Epoch: epoch, PadLen: 1272})
+		conn.WriteToUDP(b, srv.DiscoveryAddr())
+		conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 2048)
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("epoch %d: no HELLO_ACK: %v", epoch, err)
+		}
+		typ, _, v, err := udprdma2.Parse(buf[:n])
+		if err != nil || typ != udprdma2.TypeHelloAck {
+			t.Fatalf("reply type %d err %v", typ, err)
+		}
+		h := v.(udprdma2.Hello)
+		return &h
+	}
+	resumed := func(h *udprdma2.Hello) bool { return h.Flags&1 != 0 }
+
+	a := newEnv(t, Config{})
+	if h := hello(a.srv, 5); resumed(h) {
+		t.Fatal("new session: resumed set")
+	}
+	if h := hello(a.srv, 5); resumed(h) {
+		t.Fatal("duplicate of the creating HELLO: resumed set")
+	}
+	if h := hello(a.srv, 6); !resumed(h) {
+		t.Fatal("resume of a live session: resumed not set")
+	}
+	if h := hello(a.srv, 6); !resumed(h) {
+		t.Fatal("duplicate of the resuming HELLO: resumed not set")
+	}
+
+	// "Restart": a fresh server knows nothing of session 0x5EED.
+	b := newEnv(t, Config{})
+	if h := hello(b.srv, 7); resumed(h) {
+		t.Fatal("first HELLO after restart: resumed set")
+	}
+	for i := 0; i < 3; i++ {
+		if h := hello(b.srv, 7); resumed(h) {
+			t.Fatalf("duplicate %d of the HELLO that recreated the session: resumed set", i+1)
+		}
+	}
+	if h := hello(b.srv, 8); !resumed(h) {
+		t.Fatal("next epoch on the recreated session: resumed not set")
+	}
+}

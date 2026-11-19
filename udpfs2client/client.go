@@ -365,10 +365,24 @@ func (c *Client) probe(sizes []int, timeout time.Duration) (int, udprdma2.Hello,
 
 // handshake repeats one HELLO (payload p, epoch) every HelloInterval until
 // it is answered.
-func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, error) {
+// resumeStep and resumeMaxAdvance bound an unanswered resume (wire spec,
+// "UDPFS over v2"): every resumeStep without an answer the epoch advances
+// by one, at most resumeMaxAdvance past the epoch the handshake started
+// from, so a server that adopted a later epoch than the client knows of
+// (a slow probe settle) is overtaken without walking past the 127-epoch
+// half window.
+const (
+	resumeStep       = 3 * time.Second
+	resumeMaxAdvance = 8
+)
+
+// handshake repeats HELLO(p, epoch) every HelloInterval until answered,
+// advancing the epoch as above. It returns the answer and its epoch.
+func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, uint8, error) {
 	c.helloMu.Lock()
 	defer c.helloMu.Unlock()
 	c.drainAcks()
+	base, start := epoch, time.Now()
 	b := c.hello(p, epoch)
 	tick := time.NewTicker(c.opts.HelloInterval)
 	defer tick.Stop()
@@ -377,12 +391,16 @@ func (c *Client) handshake(p int, epoch uint8) (udprdma2.Hello, error) {
 		select {
 		case a := <-c.helloAck:
 			if a.h.Epoch == epoch && validAck(a, p) {
-				return a.h, nil
+				return a.h, epoch, nil
 			}
 		case <-tick.C:
+			if step := uint8(time.Since(start) / resumeStep); step > epoch-base && epoch-base < resumeMaxAdvance {
+				epoch++
+				b = c.hello(p, epoch)
+			}
 			c.sendHello(b)
 		case <-c.ctx.Done():
-			return udprdma2.Hello{}, ErrClosed
+			return udprdma2.Hello{}, epoch, ErrClosed
 		}
 	}
 }
@@ -401,13 +419,14 @@ func (c *Client) Resume() error {
 	c.epoch++
 	epoch, payload := c.epoch, c.payload
 	c.mu.Unlock()
-	ack, err := c.handshake(payload, epoch)
+	ack, epoch, err := c.handshake(payload, epoch)
 	if err != nil {
 		return err
 	}
 	c.stats.resumes.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.epoch = epoch
 	c.resumed = ack.Flags&1 != 0
 	c.sess.Reset(epoch)
 	c.lastRx.Store(time.Now().UnixNano())

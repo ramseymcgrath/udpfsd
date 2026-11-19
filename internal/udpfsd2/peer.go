@@ -69,10 +69,16 @@ type peer struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu       sync.Mutex
-	epoch    uint8
-	gen      uint64 // bumped by every HELLO that resets the session
-	dead     bool   // a reply hit ErrDeadPeer since the last reset
+	mu    sync.Mutex
+	epoch uint8
+	gen   uint64 // bumped by every HELLO that resets the session
+	// resumed is the HELLO_ACK resumed flag given to the HELLO that created
+	// the session or last reset it, i.e. the first HELLO of the current
+	// epoch. Duplicates of that HELLO echo it (R20): a server that
+	// recreated the session must keep saying resumed = 0, or a client whose
+	// first HELLO_ACK was lost would re-issue requests with stale handles.
+	resumed  bool
+	dead     bool // a reply hit ErrDeadPeer since the last reset
 	fifo     []*req
 	fifoB    int             // request bytes in fifo
 	mutating int             // mutating requests queued or executing (R13)
@@ -125,23 +131,26 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 // anything else is a delayed HELLO from an older epoch and is ignored.
 // The payload is the one of the most recent HELLO answered, which is the
 // probe the client settles on.
-func (p *peer) hello(epoch uint8, maxPayload int) bool {
+func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch d := epoch - p.epoch; {
 	case d == 0:
+		// Retransmission or another probe of the current epoch: re-answer
+		// with the original flag (R20).
 		p.sess.SetMaxPayload(maxPayload)
-		return true
+		return true, p.resumed
 	case d >= 128:
-		return false
+		return false, false
 	}
 	p.sess.SetMaxPayload(maxPayload)
 	p.epoch = epoch
 	p.gen++
 	p.dead = false
+	p.resumed = true
 	p.sess.Reset(epoch)
 	p.srv.stats.resets.Add(1)
-	return true
+	return true, true
 }
 
 func (p *peer) close() {

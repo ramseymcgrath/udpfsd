@@ -11,8 +11,11 @@
 //
 // A control port accepts text datagrams:
 //
-//	blackhole <ms>   drop everything in both directions for <ms>
-//	stats            reply with link counters
+//	blackhole <ms> [both|up|down]
+//	                   drop everything for <ms> (default both directions;
+//	                   down = server -> client only)
+//	drophelloack <n>   drop the next n HELLO_ACKs (server -> client)
+//	stats              reply with link counters
 package main
 
 import (
@@ -47,6 +50,7 @@ func main() {
 	loss := flag.Float64("loss", 0, "independent loss probability per direction")
 	rate := flag.Int64("rate", 0, "serialization rate per direction, bits/s (0 = unlimited)")
 	queue := flag.Int("queue", 0, "packets queued behind the rate limiter (0 = unbounded)")
+	reorder := flag.Float64("reorder", 0, "probability a packet is delayed past its successor (per direction)")
 	maxSize := flag.Int("max-size", 0, "drop datagrams larger than this many UDP payload bytes (0 = no limit)")
 	seed := flag.Int64("seed", 1, "random seed")
 	flag.Parse()
@@ -58,10 +62,11 @@ func main() {
 	sData := resolve(*serverData)
 
 	var client atomic.Pointer[net.UDPAddr]
-	var blackholeUntil atomic.Int64
-	var oversize, holed atomic.Uint64
-	blocked := func(n int) bool {
-		if time.Now().UnixNano() < blackholeUntil.Load() {
+	var holeUp, holeDown atomic.Int64 // blackhole deadlines (UnixNano) per direction
+	var oversize, holed, ackDropped atomic.Uint64
+	var dropAcks atomic.Int64 // HELLO_ACKs still to drop
+	blocked := func(n int, hole *atomic.Int64) bool {
+		if time.Now().UnixNano() < hole.Load() {
 			holed.Add(1)
 			return true
 		}
@@ -73,7 +78,7 @@ func main() {
 	}
 
 	cfg := func(s int64) linkemu.Config {
-		return linkemu.Config{Delay: *delay, Jitter: *jitter, Loss: *loss, RateBps: *rate, QueueLen: *queue, Seed: s}
+		return linkemu.Config{Delay: *delay, Jitter: *jitter, Loss: *loss, Reorder: *reorder, RateBps: *rate, QueueLen: *queue, Seed: s}
 	}
 	// Uplink: client -> server. The first byte tags the destination socket.
 	uplink := linkemu.New(cfg(*seed), func(b []byte) {
@@ -103,7 +108,7 @@ func main() {
 				return
 			}
 			client.Store(a)
-			if blocked(n) {
+			if blocked(n, &holeUp) {
 				continue
 			}
 			uplink.Send(append([]byte{tag}, buf[:n]...))
@@ -122,7 +127,13 @@ func main() {
 			if a.Port == sData.Port && a.IP.Equal(sData.IP) {
 				tag = tagData
 			}
-			if blocked(n) {
+			if blocked(n, &holeDown) {
+				continue
+			}
+			// Base header: low 4 bits of the first byte are the type (1 = HELLO_ACK).
+			if n >= 2 && buf[0]&0xF == 1 && dropAcks.Load() > 0 && dropAcks.Add(-1) >= 0 {
+				ackDropped.Add(1)
+				log.Printf("linkproxy: dropped a HELLO_ACK")
 				continue
 			}
 			downlink.Send(append([]byte{tag}, buf[:n]...))
@@ -131,8 +142,8 @@ func main() {
 
 	stats := func() string {
 		u, d := uplink.Stats(), downlink.Stats()
-		return fmt.Sprintf("up sent=%d dropped=%d delivered=%d; down sent=%d dropped=%d delivered=%d; oversize=%d blackholed=%d",
-			u.Sent, u.Dropped, u.Delivered, d.Sent, d.Dropped, d.Delivered, oversize.Load(), holed.Load())
+		return fmt.Sprintf("up sent=%d dropped=%d delivered=%d; down sent=%d dropped=%d delivered=%d; oversize=%d blackholed=%d hello_acks_dropped=%d",
+			u.Sent, u.Dropped, u.Delivered, d.Sent, d.Dropped, d.Delivered, oversize.Load(), holed.Load(), ackDropped.Load())
 	}
 	if *ctlAddr != "" {
 		ctl := listen(*ctlAddr)
@@ -146,10 +157,26 @@ func main() {
 				f := strings.Fields(string(buf[:n]))
 				reply := "error"
 				switch {
-				case len(f) == 2 && f[0] == "blackhole":
-					if ms, err := strconv.Atoi(f[1]); err == nil {
-						blackholeUntil.Store(time.Now().Add(time.Duration(ms) * time.Millisecond).UnixNano())
-						log.Printf("linkproxy: blackhole %d ms", ms)
+				case (len(f) == 2 || len(f) == 3) && f[0] == "blackhole":
+					dir := "both"
+					if len(f) == 3 {
+						dir = f[2]
+					}
+					if ms, err := strconv.Atoi(f[1]); err == nil && (dir == "both" || dir == "up" || dir == "down") {
+						until := time.Now().Add(time.Duration(ms) * time.Millisecond).UnixNano()
+						if dir != "down" {
+							holeUp.Store(until)
+						}
+						if dir != "up" {
+							holeDown.Store(until)
+						}
+						log.Printf("linkproxy: blackhole %d ms (%s)", ms, dir)
+						reply = "ok"
+					}
+				case len(f) == 2 && f[0] == "drophelloack":
+					if k, err := strconv.Atoi(f[1]); err == nil {
+						dropAcks.Store(int64(k))
+						log.Printf("linkproxy: dropping the next %d HELLO_ACK(s)", k)
 						reply = "ok"
 					}
 				case len(f) == 1 && f[0] == "stats":
@@ -159,8 +186,8 @@ func main() {
 			}
 		}()
 	}
-	log.Printf("linkproxy: disc %s data %s -> server %s / %s (delay %v jitter %v loss %v rate %d max-size %d)",
-		ld.LocalAddr(), ldata.LocalAddr(), sDisc, sData, *delay, *jitter, *loss, *rate, *maxSize)
+	log.Printf("linkproxy: disc %s data %s -> server %s / %s (delay %v jitter %v loss %v reorder %v rate %d max-size %d)",
+		ld.LocalAddr(), ldata.LocalAddr(), sDisc, sData, *delay, *jitter, *loss, *reorder, *rate, *maxSize)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

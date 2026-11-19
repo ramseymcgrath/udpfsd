@@ -33,7 +33,8 @@ type Config struct {
 	IdleTTL time.Duration
 	// QueuedReplies bounds replies handed to the transport per session (one
 	// streaming, the rest queued behind it so the next starts at once);
-	// default 2.
+	// default 8 (R19: a slot is held until its reply is fully ACKed, so at
+	// WAN RTTs this caps pipelined reads at QueuedReplies x size per RTT).
 	QueuedReplies int
 	// MaxSessions caps live sessions; a HELLO for a new session beyond it
 	// evicts the session idle longest. Default 32.
@@ -121,7 +122,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.IdleTTL = time.Hour
 	}
 	if cfg.QueuedReplies <= 0 {
-		cfg.QueuedReplies = 2
+		cfg.QueuedReplies = 8
 	}
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 32
@@ -289,6 +290,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 	var evict *peer
 	s.mu.Lock()
 	pr, existed := s.peers[h.SessionID]
+	resumed := false // a new session (R20: its duplicates say 0 too)
 	if !existed {
 		if len(s.peers) >= s.cfg.MaxSessions {
 			evict = s.oldestLocked()
@@ -305,7 +307,8 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 	} else {
 		// Epochs only move forward (serial arithmetic, half window 128):
 		// a delayed HELLO from an older epoch is ignored, not answered.
-		if !pr.hello(h.Epoch, p) {
+		var ok bool
+		if ok, resumed = pr.hello(h.Epoch, p); !ok {
 			s.mu.Unlock()
 			return
 		}
@@ -339,7 +342,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		Version:      udprdma2.Version,
 		SessionID:    h.SessionID,
 		MaxPayload:   uint16(p),
-		Flags:        boolFlag(existed),
+		Flags:        boolFlag(resumed),
 		ServerWindow: udprdma2.MaxWindow,
 		Epoch:        h.Epoch,
 		PadLen:       uint32(p - 8),
