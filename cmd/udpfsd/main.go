@@ -14,6 +14,7 @@ import (
 
 	"github.com/pcm720/udpfsd/internal/fs"
 	"github.com/pcm720/udpfsd/internal/fs/compression"
+	"github.com/pcm720/udpfsd/internal/metrics"
 	"github.com/pcm720/udpfsd/internal/udpfsd"
 	"github.com/pcm720/udpfsd/internal/udpfsd2"
 	"github.com/pcm720/udpfsd/udprdma"
@@ -40,6 +41,7 @@ var (
 	peerTimeout          = flag.String("peer-timeout", "", "Time before inactive peer gets removed in Go time.Duration format\nEnvironment variable: PEER_TIMEOUT (default 1h = 1 hour; v2: at least 10m)")
 	protoV2              = flag.Bool("v2", false, "Serve the UDPRDMA v2 protocol (WAN) instead of v1 (discovery port 62976, data :62977)\nEnvironment variable: PROTO=2")
 	deadPeer             = flag.String("dead-peer", "", "v2: time without ACK progress before a client counts as unreachable (its session is kept for resume)\nEnvironment variable: DEAD_PEER (default 60s)")
+	nstatPort            = flag.Int("nstat-port", 18194, "v2: UDP port receiving the PS2's NSTAT lines (udptty broadcast), forwarded as ps2.client.<key> metrics; 0 disables\nEnvironment variable: NSTAT_PORT")
 )
 
 // minIdleTTL is the shortest v2 session idle TTL: handles must outlive a
@@ -151,7 +153,22 @@ func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
 			log.Fatalf("bad dead-peer duration %q: %v", *deadPeer, err)
 		}
 	}
+	var sink metrics.Sink = metrics.Nop()
+	if addr := os.Getenv("DOGSTATSD_ADDR"); addr != "" {
+		st, err := metrics.NewStatsd(addr)
+		if err != nil {
+			log.Fatalf("bad DOGSTATSD_ADDR %q: %v", addr, err)
+		}
+		sink = st
+		log.Printf("emitting DogStatsD metrics to %s", addr)
+	}
+	nstatAddr := ""
+	if *nstatPort > 0 {
+		nstatAddr = fmt.Sprintf(":%d", *nstatPort)
+	}
 	server, err := udpfsd2.New(udpfsd2.Config{
+		Metrics:       sink,
+		NSTATAddr:     nstatAddr,
 		DiscoveryAddr: fmt.Sprintf(":%d", discPort),
 		DataAddr:      dataAddr,
 		FS:            fsbackend,
@@ -180,6 +197,11 @@ func loadEnvironment() {
 	})
 	if value := envVarLookup("proto", ""); value == "2" {
 		*protoV2 = true
+	}
+	if value := envVarLookup("nstat-port", ""); value != "" {
+		if v, err := strconv.Atoi(value); err == nil {
+			*nstatPort = v
+		}
 	}
 	if value := envVarLookup("dead-peer", *deadPeer); value != "" {
 		*deadPeer = value

@@ -59,6 +59,11 @@ type peer struct {
 	sess   *udprdma2.Session
 	lastRx atomic.Int64 // UnixNano of the last packet from the client
 
+	cc        *udprdma2.BBRLite
+	txBytes   atomic.Uint64 // bytes handed to the UDP socket for this session
+	rebinds   atomic.Uint64
+	completed atomic.Uint64 // requests executed (progress marker for stalls)
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -91,19 +96,22 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 	}
 	p.addr.Store(addr)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
+	p.cc = udprdma2.NewBBRLite(16, 4, udprdma2.MaxWindow)
 	p.sess = udprdma2.NewSession(udprdma2.Config{
 		MaxPayload:      maxPayload,
 		DeadPeer:        s.cfg.DeadPeer,
 		DeliverUnposted: true,
-		CC:              udprdma2.NewBBRLite(16, 4, udprdma2.MaxWindow),
+		CC:              p.cc,
 		Epoch:           epoch,
 	}, func(b []byte) error {
-		_, err := s.data.WriteToUDP(b, p.addr.Load())
+		n, err := s.data.WriteToUDP(b, p.addr.Load())
+		p.txBytes.Add(uint64(n))
 		return err
 	})
-	p.wg.Add(2)
+	p.wg.Add(3)
 	go p.dispatch()
 	go p.work()
+	go p.emitMetrics()
 	return p
 }
 
@@ -244,6 +252,8 @@ func (p *peer) work() {
 			t0 := time.Now()
 			rep := p.run(r)
 			r.rep = &rep
+			p.completed.Add(1)
+			p.srv.cfg.Metrics.Histogram("udpfsd.request_ms", float64(time.Since(t0).Microseconds())/1000, p.tags()...)
 			if p.srv.cfg.Verbose {
 				log.Printf("udpfsd2: session %08x req %d type 0x%02x: %v", p.id, r.id, firstByte(r.hdr), time.Since(t0))
 			}

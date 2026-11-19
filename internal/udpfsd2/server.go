@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pcm720/udpfsd/internal/metrics"
 	"github.com/pcm720/udpfsd/udpfs"
 	"github.com/pcm720/udpfsd/udprdma2"
 )
@@ -38,6 +39,16 @@ type Config struct {
 	// evicts the session idle longest. Default 32.
 	MaxSessions int
 	Verbose     bool
+	// Metrics receives per-session metrics; nil means metrics.Nop().
+	Metrics metrics.Sink
+	// MetricsEvery is the per-session gauge interval; default 1 s.
+	MetricsEvery time.Duration
+	// StallAfter is how long outstanding requests may go without progress
+	// before udpfsd.stall counts an episode; default 1 s.
+	StallAfter time.Duration
+	// NSTATAddr, when set, binds a UDP listener forwarding the PS2's NSTAT
+	// lines (from IPs with a live session) as ps2.client.<key> gauges.
+	NSTATAddr string
 }
 
 // FIFO bounds per session: past either, the dispatcher stops pulling from
@@ -82,6 +93,7 @@ type Server struct {
 	byAddr map[string]*peer // by current client address
 
 	handles handleTable
+	nstat   *metrics.NSTATListener
 	stats   counters
 	done    chan struct{}
 	wg      sync.WaitGroup
@@ -114,6 +126,15 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 32
 	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.Nop()
+	}
+	if cfg.MetricsEvery <= 0 {
+		cfg.MetricsEvery = time.Second
+	}
+	if cfg.StallAfter <= 0 {
+		cfg.StallAfter = time.Second
+	}
 	s := &Server{
 		cfg:     cfg,
 		peers:   map[uint32]*peer{},
@@ -128,6 +149,13 @@ func New(cfg Config) (*Server, error) {
 	if s.data, err = listen(cfg.DataAddr); err != nil {
 		s.disc.Close()
 		return nil, err
+	}
+	if cfg.NSTATAddr != "" {
+		if s.nstat, err = metrics.ListenNSTAT(cfg.NSTATAddr, s.sessionForIP, cfg.Metrics); err != nil {
+			s.disc.Close()
+			s.data.Close()
+			return nil, err
+		}
 	}
 	s.wg.Add(3)
 	go s.readLoop(s.disc)
@@ -181,6 +209,9 @@ func (s *Server) Close() {
 		close(s.done)
 		s.disc.Close()
 		s.data.Close()
+		if s.nstat != nil {
+			s.nstat.Close()
+		}
 		s.mu.Lock()
 		peers := make([]*peer, 0, len(s.peers))
 		for _, p := range s.peers {
@@ -284,6 +315,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 				delete(s.byAddr, old.String())
 			}
 			pr.addr.Store(&a)
+			pr.rebinds.Add(1)
 			s.stats.rebinds.Add(1)
 			log.Printf("udpfsd2: session %08x rebound %s -> %s", h.SessionID, old, &a)
 		}
