@@ -41,6 +41,7 @@ var (
 	peerTimeout          = flag.String("peer-timeout", "", "Time before inactive peer gets removed in Go time.Duration format\nEnvironment variable: PEER_TIMEOUT (default 1h = 1 hour; v2: at least 10m)")
 	protoV2              = flag.Bool("v2", false, "Serve the UDPRDMA v2 protocol (WAN) instead of v1 (discovery port 62976, data :62977)\nEnvironment variable: PROTO=2")
 	deadPeer             = flag.String("dead-peer", "", "v2: time without ACK progress before a client counts as unreachable (its session is kept for resume)\nEnvironment variable: DEAD_PEER (default 60s)")
+	queuedReplies        = flag.Int("queued-replies", 0, "v2: replies handed to the transport per session (0 = server default, 2); each slot is held until its reply is fully ACKed, so at WAN RTTs this bounds pipelined READ throughput\nEnvironment variable: QUEUED_REPLIES")
 	nstatPort            = flag.Int("nstat-port", 18194, "v2: UDP port receiving the PS2's NSTAT lines (udptty broadcast), forwarded as ps2.client.<key> metrics; 0 disables\nEnvironment variable: NSTAT_PORT")
 )
 
@@ -174,6 +175,7 @@ func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
 		FS:            fsbackend,
 		DeadPeer:      dp,
 		IdleTTL:       idleTTL,
+		QueuedReplies: *queuedReplies,
 		Verbose:       *verbose,
 	})
 	if err != nil {
@@ -201,6 +203,11 @@ func loadEnvironment() {
 	if value := envVarLookup("nstat-port", ""); value != "" {
 		if v, err := strconv.Atoi(value); err == nil {
 			*nstatPort = v
+		}
+	}
+	if value := envVarLookup("queued-replies", ""); value != "" {
+		if v, err := strconv.Atoi(value); err == nil {
+			*queuedReplies = v
 		}
 	}
 	if value := envVarLookup("dead-peer", *deadPeer); value != "" {
