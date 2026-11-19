@@ -105,3 +105,25 @@ func udpfsFlagsToOSFlags(flags uint16) int {
 
 	return os.O_RDONLY
 }
+
+// PositionalFS adds the positional I/O used by the v2 server, whose
+// pipelined requests carry explicit offsets instead of sharing a handle's
+// file position.
+type PositionalFS interface {
+	FS
+	// ReadAt reads up to len(buf) bytes at off; a short count at end of file
+	// is not an error.
+	ReadAt(handle int32, off int64, buf []byte) (int, error)
+	// WriteAt writes b at off and fsyncs before returning.
+	WriteAt(handle int32, off int64, b []byte) (int, error)
+	// WriteCur writes b at the handle's current position and fsyncs.
+	WriteCur(handle int32, b []byte) (int, error)
+	// SectorSize is the BREAD/BWRITE sector size for handle.
+	SectorSize(handle int32) int
+}
+
+// ErrnoOf maps err to a positive PS2 errno (EIO when unknown, 0 for nil).
+func ErrnoOf(err error) int32 { return errToErrno(err) }
+
+// OSFlags converts UDPFS open flags to os.OpenFile flags.
+func OSFlags(flags uint16) int { return udpfsFlagsToOSFlags(flags) }

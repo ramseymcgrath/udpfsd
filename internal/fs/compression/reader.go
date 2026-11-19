@@ -33,17 +33,35 @@ func NewCachedReader(br BlockReader, cacheSize int, info os.FileInfo) *CachedRea
 }
 
 func (c *CachedReader) Read(p []byte) (n int, err error) {
-	if c.pos >= c.size {
+	n, err = c.ReadAt(p, c.pos)
+	c.pos += int64(n)
+	if err == io.EOF && n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+// ReadAt reads len(p) bytes of uncompressed data starting at off, without
+// using or moving the Read position. It returns io.EOF when off is at or past
+// the end, or when fewer than len(p) bytes remain. Not safe for concurrent
+// use (the block cache is unsynchronized); callers serialize per reader.
+func (c *CachedReader) ReadAt(p []byte, off int64) (n int, err error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= c.size {
 		return 0, io.EOF
 	}
-	remaining := c.size - c.pos
-	if int64(len(p)) > remaining {
+	short := false
+	if remaining := c.size - off; int64(len(p)) > remaining {
 		p = p[:remaining]
+		short = true
 	}
 	read := 0
-	for len(p) > 0 && c.pos < c.size {
-		blockIdx := int(c.pos / int64(c.blockSize))
-		offsetInBlock := int(c.pos % int64(c.blockSize))
+	pos := off
+	for len(p) > 0 && pos < c.size {
+		blockIdx := int(pos / int64(c.blockSize))
+		offsetInBlock := int(pos % int64(c.blockSize))
 		lastBlockSize := c.blockSize
 		if blockIdx == c.numBlocks-1 && c.size%int64(c.blockSize) != 0 {
 			lastBlockSize = int(c.size % int64(c.blockSize))
@@ -63,7 +81,10 @@ func (c *CachedReader) Read(p []byte) (n int, err error) {
 		copy(p, block[offsetInBlock:offsetInBlock+toRead])
 		p = p[toRead:]
 		read += toRead
-		c.pos += int64(toRead)
+		pos += int64(toRead)
+	}
+	if short {
+		return read, io.EOF
 	}
 	return read, nil
 }

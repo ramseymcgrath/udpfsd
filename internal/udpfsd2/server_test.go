@@ -1,0 +1,543 @@
+package udpfsd2
+
+import (
+	"bytes"
+	"errors"
+	"math/rand"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pcm720/udpfsd/internal/fs"
+	"github.com/pcm720/udpfsd/internal/linkemu"
+	"github.com/pcm720/udpfsd/udpfs"
+	"github.com/pcm720/udpfsd/udpfs2client"
+	"github.com/pcm720/udpfsd/udprdma2"
+)
+
+const (
+	oRDONLY = udpfs.Flag_ReadOnly
+	oRDWR   = udpfs.Flag_ReadWrite
+)
+
+// countingFS counts positional writes and can slow down reads of files
+// whose name matches slowSuffix (stands in for an expensive decompression).
+type countingFS struct {
+	*fs.Backend
+	writes     atomic.Int64
+	slowSuffix string
+	slowFor    time.Duration
+	names      sync.Map // handle -> path
+}
+
+func (c *countingFS) Open(path string, flag int, isDir bool) (int32, udpfs.StatInfo, error) {
+	h, st, err := c.Backend.Open(path, flag, isDir)
+	if err == nil && h > 0 {
+		c.names.Store(h, path)
+	}
+	return h, st, err
+}
+
+func (c *countingFS) ReadAt(h int32, off int64, buf []byte) (int, error) {
+	if c.slowSuffix != "" {
+		if p, ok := c.names.Load(h); ok && strings.HasSuffix(p.(string), c.slowSuffix) {
+			time.Sleep(c.slowFor)
+		}
+	}
+	return c.Backend.ReadAt(h, off, buf)
+}
+
+func (c *countingFS) WriteAt(h int32, off int64, b []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Backend.WriteAt(h, off, b)
+}
+
+func (c *countingFS) WriteCur(h int32, b []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Backend.WriteCur(h, b)
+}
+
+type env struct {
+	root string
+	fs   *countingFS
+	srv  *Server
+}
+
+func newEnv(t *testing.T, cfg Config) *env {
+	t.Helper()
+	root := t.TempDir()
+	be, err := fs.NewBackend(fs.WithFSRoot(root), fs.WithCompression(), fs.WithCompressionCacheSize(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{root: root, fs: &countingFS{Backend: be}}
+	cfg.FS = e.fs
+	cfg.DiscoveryAddr = "127.0.0.1:0"
+	cfg.DataAddr = "127.0.0.1:0"
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	e.srv = srv
+	return e
+}
+
+func (e *env) file(t *testing.T, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(e.root, name), data, 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func randBytes(seed int64, n int) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(seed)).Read(b)
+	return b
+}
+
+func dial(t *testing.T, addr string, sid uint32, opts udpfs2client.Options) *udpfs2client.Client {
+	t.Helper()
+	if opts.LocalAddr == "" {
+		opts.LocalAddr = "127.0.0.1:0"
+	}
+	c, err := udpfs2client.Dial(addr, sid, opts)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// readPipelined reads [0,size) in chunk-sized reads with depth outstanding.
+func readPipelined(t *testing.T, c *udpfs2client.Client, h udpfs2client.Handle, size, chunk, depth int) []byte {
+	t.Helper()
+	out := make([]byte, 0, size)
+	var q []<-chan udpfs2client.ReadResult
+	off := 0
+	for off < size || len(q) > 0 {
+		for len(q) < depth && off < size {
+			n := chunk
+			if size-off < n {
+				n = size - off
+			}
+			q = append(q, c.ReadAsync(h, int64(off), n))
+			off += n
+		}
+		select {
+		case r := <-q[0]:
+			if r.Err != nil {
+				t.Fatalf("read at %d: %v", len(out), r.Err)
+			}
+			out = append(out, r.Data...)
+		case <-time.After(60 * time.Second):
+			t.Fatalf("read at %d timed out", len(out))
+		}
+		q = q[1:]
+	}
+	return out
+}
+
+func waitFor(t *testing.T, what string, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+var wan = linkemu.Config{Delay: 20 * time.Millisecond, Jitter: 5 * time.Millisecond, Loss: 0.005, Seed: 1}
+
+func TestReadFileE2E(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(1, 8<<20)
+	e.file(t, "game.iso", data)
+	s2c := wan
+	s2c.Seed = 2
+	p := newProxy(t, e.srv, wan, s2c)
+	c := dial(t, p.Disc(), 0x1001, udpfs2client.Options{})
+	h, err := c.Open("game.iso", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readPipelined(t, c, h, len(data), 64<<10, 4)
+	if !bytes.Equal(got, data) {
+		t.Fatal("8 MiB pipelined read differs")
+	}
+	// Past EOF: short read, then empty.
+	if b, err := c.Read(h, int64(len(data)-100), 4096); err != nil || !bytes.Equal(b, data[len(data)-100:]) {
+		t.Fatalf("tail read: %d bytes, %v", len(b), err)
+	}
+	if b, err := c.Read(h, int64(len(data)), 4096); err != nil || len(b) != 0 {
+		t.Fatalf("EOF read: %d bytes, %v", len(b), err)
+	}
+}
+
+func TestCompressedRead(t *testing.T) {
+	e := newEnv(t, Config{})
+	cso, err := os.ReadFile("../fs/compression/test/test.cso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("../fs/compression/test/test.iso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.file(t, "game.cso", cso)
+	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1002, udpfs2client.Options{})
+	h, err := c.Open("game.cso.iso", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readPipelined(t, c, h, len(want), 48<<10, 4)
+	if !bytes.Equal(got, want) {
+		t.Fatal("CSO read differs from decompressed bytes")
+	}
+	// Random-order reads go through ReadAt, not a shared position.
+	for _, off := range []int{len(want) - 5000, 0, 777777, 2048} {
+		b, err := c.Read(h, int64(off), 3000)
+		n := min(3000, len(want)-off)
+		if err != nil || !bytes.Equal(b, want[off:off+n]) {
+			t.Fatalf("read at %d: %v", off, err)
+		}
+	}
+}
+
+func TestLargeReadNoPanic(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(3, 3<<20)
+	e.file(t, "big.bin", data)
+	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1003, udpfs2client.Options{})
+	h, err := c.Open("big.bin", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Read(h, 4096, 512<<10)
+	if err != nil || !bytes.Equal(b, data[4096:4096+512<<10]) {
+		t.Fatalf("512 KiB read: %d bytes, %v", len(b), err)
+	}
+	b, err = c.Read(h, 0, MaxRead)
+	if err != nil || !bytes.Equal(b, data[:MaxRead]) {
+		t.Fatalf("1 MiB read: %d bytes, %v", len(b), err)
+	}
+	// Over the cap: an error reply, and the session keeps working.
+	_, err = c.Read(h, 0, MaxRead+4096)
+	var en udpfs.Errno
+	if !errors.As(err, &en) || en != -udpfs.EINVAL {
+		t.Fatalf("over-cap read: %v, want EINVAL", err)
+	}
+	if b, err := c.Read(h, 0, 100); err != nil || !bytes.Equal(b, data[:100]) {
+		t.Fatalf("read after over-cap: %v", err)
+	}
+	// The v1 backend path no longer panics on a large READ either.
+	be := e.fs.Backend
+	h1, _, err := be.Open("big.bin", os.O_RDONLY, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := be.Read(h1, 1<<20, make([]byte, 128<<10)); err == nil {
+		t.Fatal("v1 Read over buffer: want error")
+	}
+	if _, err := be.Bread(h1, 0, 1024, make([]byte, 128<<10)); err == nil {
+		t.Fatal("v1 Bread over buffer: want error")
+	}
+}
+
+// Review Focus 5: a write whose reply is lost is re-issued after a stall,
+// after a rebind and after a resume HELLO; a duplicate HELLO arrives too.
+// The write must reach the file exactly once.
+func TestWriteExactlyOnce(t *testing.T) {
+	e := newEnv(t, Config{})
+	orig := bytes.Repeat([]byte{0xAA}, 64<<10)
+	e.file(t, "vmc.bin", orig)
+	link := linkemu.Config{Delay: 5 * time.Millisecond}
+	p := newProxy(t, e.srv, link, link)
+	c := dial(t, p.Disc(), 0x1004, udpfs2client.Options{StallTimeout: 300 * time.Millisecond})
+	h, err := c.Open("vmc.bin", oRDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := randBytes(4, 16<<10)
+
+	// Lose every reply DATA packet (WRITE_DONE) from now on.
+	p.setDrop(nil, func(b []byte) bool { return len(b) > 0 && b[0]&0xF == udprdma2.TypeData })
+	done := make(chan error, 1)
+	go func() { done <- c.Write(h, 4096, payload) }()
+	waitFor(t, "write applied", 5*time.Second, func() bool { return e.fs.writes.Load() == 1 })
+	waitFor(t, "stall re-issue", 5*time.Second, func() bool { return c.Stats().Reissued >= 1 })
+
+	r := c.Stats().Reissued
+	if err := c.Rebind("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "rebind re-issue", 5*time.Second, func() bool { return c.Stats().Reissued > r })
+	if !c.LastHelloResumed() {
+		t.Fatal("HELLO_ACK after rebind: resumed flag not set")
+	}
+	if e.srv.Stats().Rebinds != 1 {
+		t.Fatalf("server rebinds = %d, want 1", e.srv.Stats().Rebinds)
+	}
+	resets := e.srv.Stats().Resets
+	if err := c.RepeatHello(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := e.srv.Stats().Resets; got != resets {
+		t.Fatalf("duplicate HELLO (same epoch) reset the session: %d -> %d", resets, got)
+	}
+	r = c.Stats().Reissued
+	if err := c.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "resume re-issue", 5*time.Second, func() bool { return c.Stats().Reissued > r })
+
+	p.setDrop(nil, nil)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("write never completed")
+	}
+	if n := e.fs.writes.Load(); n != 1 {
+		t.Fatalf("write applied %d times", n)
+	}
+	retries := c.Stats().Reissued
+	waitFor(t, "dedupe counter == retries", 3*time.Second, func() bool { return e.srv.Stats().WriteDups == retries })
+	if retries < 3 {
+		t.Fatalf("only %d retries", retries)
+	}
+	got, _ := os.ReadFile(filepath.Join(e.root, "vmc.bin"))
+	want := append([]byte(nil), orig...)
+	copy(want[4096:], payload)
+	if !bytes.Equal(got, want) {
+		t.Fatal("file content wrong")
+	}
+	// The session still works and a new write is applied.
+	if err := c.Write(h, 0, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.fs.writes.Load(); n != 2 {
+		t.Fatalf("second write: applied count %d", n)
+	}
+	t.Logf("retries=%d dups=%d", retries, e.srv.Stats().WriteDups)
+}
+
+func TestRebindResume(t *testing.T) {
+	e := newEnv(t, Config{})
+	data := randBytes(5, 6<<20)
+	e.file(t, "game.iso", data)
+	s2c := wan
+	s2c.Seed = 7
+	p := newProxy(t, e.srv, wan, s2c)
+	c := dial(t, p.Disc(), 0x1005, udpfs2client.Options{})
+	if c.LastHelloResumed() {
+		t.Fatal("first HELLO_ACK: resumed set")
+	}
+	h, err := c.Open("game.iso", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		got = readPipelined(t, c, h, len(data), 64<<10, 4)
+	}()
+	time.Sleep(400 * time.Millisecond)
+	if err := c.Rebind("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	<-readDone
+	if !bytes.Equal(got, data) {
+		t.Fatal("read across rebind differs")
+	}
+	if !c.LastHelloResumed() {
+		t.Fatal("HELLO_ACK after rebind: resumed flag not set")
+	}
+	if e.srv.Stats().Rebinds < 1 {
+		t.Fatal("server counted no rebind")
+	}
+}
+
+func TestTwoSessionsIsolated(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.fs.slowSuffix, e.fs.slowFor = ".cso.iso", 300*time.Millisecond
+	cso, err := os.ReadFile("../fs/compression/test/test.cso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.file(t, "slow.cso", cso)
+	raw := randBytes(6, 1<<20)
+	e.file(t, "raw.bin", raw)
+	addr := e.srv.DiscoveryAddr().String()
+	a := dial(t, addr, 0x2001, udpfs2client.Options{})
+	b := dial(t, addr, 0x2002, udpfs2client.Options{})
+	ha, err := a.Open("slow.cso.iso", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb, err := b.Open("raw.bin", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // session A keeps its worker busy "decompressing"
+		defer wg.Done()
+		for off := int64(0); ; off += 64 << 10 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			<-a.ReadAsync(ha, off%(1<<20), 64<<10)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	var worst time.Duration
+	for i := 0; i < 20; i++ {
+		t0 := time.Now()
+		got, err := b.Read(hb, int64(i)*4096, 4096)
+		d := time.Since(t0)
+		if err != nil || !bytes.Equal(got, raw[i*4096:(i+1)*4096]) {
+			t.Fatalf("session B read %d: %v", i, err)
+		}
+		worst = max(worst, d)
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	if worst >= 50*time.Millisecond {
+		t.Fatalf("session B worst read latency %v while A decompresses (want < 50ms)", worst)
+	}
+	t.Logf("session B worst latency %v", worst)
+}
+
+// R4: an outage longer than the server's dead-peer deadline still resumes
+// through the normal HELLO path, with the session's handles intact.
+func TestResumeAfterDeadPeer(t *testing.T) {
+	e := newEnv(t, Config{DeadPeer: 2 * time.Second})
+	data := randBytes(8, 4<<20)
+	e.file(t, "game.iso", data)
+	link := linkemu.Config{Delay: 10 * time.Millisecond}
+	p := newProxy(t, e.srv, link, link)
+	c := dial(t, p.Disc(), 0x1006, udpfs2client.Options{StallTimeout: 500 * time.Millisecond})
+	h, err := c.Open("game.iso", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		got = readPipelined(t, c, h, len(data), 256<<10, 4)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	p.setDrop(dropAll, dropAll) // total outage
+	waitFor(t, "server dead-peer", 10*time.Second, func() bool { return e.srv.Stats().DeadPeers >= 1 })
+	time.Sleep(time.Second) // stay dead a while longer
+	p.setDrop(nil, nil)
+	select {
+	case <-readDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("read did not resume after dead peer")
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("read across dead-peer outage differs")
+	}
+	if !c.LastHelloResumed() {
+		t.Fatal("resume after dead peer: resumed flag not set")
+	}
+	// The handle opened before the outage still works.
+	if b, err := c.Read(h, 0, 1000); err != nil || !bytes.Equal(b, data[:1000]) {
+		t.Fatalf("handle after resume: %v", err)
+	}
+	if e.srv.Stats().Sessions != 1 {
+		t.Fatalf("sessions = %d, want the one resumed session", e.srv.Stats().Sessions)
+	}
+}
+
+// Sessions (and the handles they own) are dropped only after the idle TTL.
+func TestSessionIdleGC(t *testing.T) {
+	e := newEnv(t, Config{IdleTTL: 300 * time.Millisecond})
+	e.file(t, "a.bin", []byte("hello"))
+	c := dial(t, e.srv.DiscoveryAddr().String(), 0x1007, udpfs2client.Options{})
+	if _, err := c.Open("a.bin", oRDWR); err != nil {
+		t.Fatal(err)
+	}
+	if e.srv.Stats().Sessions != 1 {
+		t.Fatal("no session")
+	}
+	c.Close()
+	waitFor(t, "session GC", 3*time.Second, func() bool { return e.srv.Stats().Sessions == 0 })
+	// The handle was closed with the session: the file opens for writing again.
+	c2 := dial(t, e.srv.DiscoveryAddr().String(), 0x1008, udpfs2client.Options{})
+	if _, err := c2.Open("a.bin", oRDWR); err != nil {
+		t.Fatalf("reopen after GC: %v", err)
+	}
+}
+
+// MTU probe: a HELLO is answered only if 14+max_payload fits the server's
+// cap and the padding actually arrived.
+func TestHelloProbe(t *testing.T) {
+	e := newEnv(t, Config{MaxPayload: 1280})
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	hello := func(p uint16, pad uint32, epoch uint8) *udprdma2.Hello {
+		b := udprdma2.MarshalHello(udprdma2.Hello{ServiceID: udprdma2.ServiceID, Version: udprdma2.Version,
+			SessionID: 0xABCD, MaxPayload: p, Epoch: epoch, PadLen: pad})
+		conn.WriteToUDP(b, e.srv.DiscoveryAddr())
+		conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		buf := make([]byte, 2048)
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return nil
+		}
+		typ, _, v, err := udprdma2.Parse(buf[:n])
+		if err != nil || typ != udprdma2.TypeHelloAck {
+			t.Fatalf("reply type %d err %v", typ, err)
+		}
+		h := v.(udprdma2.Hello)
+		return &h
+	}
+	if h := hello(1408, 1400, 1); h != nil {
+		t.Fatal("1408 > cap answered")
+	}
+	if h := hello(1280, 100, 1); h != nil {
+		t.Fatal("unpadded probe answered")
+	}
+	h := hello(1280, 1272, 1)
+	if h == nil || h.MaxPayload != 1280 || h.Epoch != 1 || h.SessionID != 0xABCD || h.Flags&1 != 0 {
+		t.Fatalf("1280 probe: %+v", h)
+	}
+	h = hello(1152, 1144, 2)
+	if h == nil || h.MaxPayload != 1152 || h.Flags&1 != 1 {
+		t.Fatalf("1152 probe on existing session: %+v", h)
+	}
+	if h := hello(1152, 1144, 2); h == nil || h.Epoch != 2 {
+		t.Fatal("repeated HELLO not re-acknowledged")
+	}
+	// Probes of one exchange (same epoch) leave the largest answered size.
+	hello(1280, 1272, 3)
+	hello(1152, 1144, 3)
+	e.srv.mu.Lock()
+	pr := e.srv.peers[0xABCD]
+	e.srv.mu.Unlock()
+	if got := pr.sess.MaxPayload(); got != 1280 {
+		t.Fatalf("payload after probes 1280,1152 in one epoch: %d", got)
+	}
+}

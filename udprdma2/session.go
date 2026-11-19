@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -171,6 +172,8 @@ type Session struct {
 	send func([]byte) error
 	now  func() time.Time
 
+	maxPayload atomic.Int32 // data bytes per packet (SetMaxPayload)
+
 	mu     sync.Mutex
 	sendMu sync.Mutex // serializes send; taken while holding mu, never the reverse
 	closed bool
@@ -231,6 +234,7 @@ func NewSession(cfg Config, send func([]byte) error) *Session {
 		posts:    map[uint32]*rxMsg{},
 		incoming: make(chan Message, incomingQueue),
 	}
+	s.maxPayload.Store(int32(cfg.MaxPayload))
 	s.resetLocked(nil, cfg.Epoch)
 	s.timer = time.AfterFunc(time.Hour, s.onTimer)
 	s.timer.Stop()
@@ -266,25 +270,46 @@ func (s *Session) Stats() Stats {
 // (abandoning sequenced packets would leave a permanent hole). The Session
 // copies data; the caller may reuse it once SendMessage returns.
 func (s *Session) SendMessage(ctx context.Context, requestID uint32, appHdr, data []byte) error {
+	done := s.SendMessageAsync(requestID, appHdr, data)
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// SendMessageAsync queues one message and returns at once. The message is
+// in the send queue when it returns, so messages queued by one goroutine
+// are transmitted in call order. The channel receives exactly one result,
+// as SendMessage would return it (nil once every packet is ACKed). data is
+// copied before SendMessageAsync returns.
+func (s *Session) SendMessageAsync(requestID uint32, appHdr, data []byte) <-chan error {
+	done := make(chan error, 1)
 	switch {
 	case len(appHdr)%4 != 0 || len(appHdr) > 60:
-		return ErrBadHeader
+		done <- ErrBadHeader
+		return done
 	case requestID > MaxRequestID:
-		return ErrBadRequest
+		done <- ErrBadRequest
+		return done
 	case len(data) > MaxMessage:
-		return ErrTooLarge
+		done <- ErrTooLarge
+		return done
 	}
-	m := &txMsg{pkts: s.segment(requestID, appHdr, data), done: make(chan error, 1)}
+	m := &txMsg{pkts: s.segment(requestID, appHdr, data), done: done}
 	m.remaining = len(m.pkts)
 
 	s.mu.Lock()
 	switch {
 	case s.closed:
 		s.mu.Unlock()
-		return ErrClosed
+		done <- ErrClosed
+		return done
 	case s.dead:
 		s.mu.Unlock()
-		return ErrDeadPeer
+		done <- ErrDeadPeer
+		return done
 	}
 	now := s.now()
 	if !s.busy() {
@@ -295,20 +320,27 @@ func (s *Session) SendMessage(ctx context.Context, requestID uint32, appHdr, dat
 	s.pump(now, &out)
 	s.arm(now)
 	s.unlockAndFlush(out)
-
-	select {
-	case err := <-m.done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return done
 }
+
+// SetMaxPayload changes the data bytes per packet (including the app
+// header) for messages queued from now on, e.g. when a HELLO negotiates a
+// new path MTU. Values below 64 are raised to 64.
+func (s *Session) SetMaxPayload(n int) {
+	if n < 64 {
+		n = 64
+	}
+	s.maxPayload.Store(int32(n))
+}
+
+// MaxPayload returns the current data bytes per packet.
+func (s *Session) MaxPayload() int { return int(s.maxPayload.Load()) }
 
 func (s *Session) segment(id uint32, hdr, data []byte) [][]byte {
 	var pkts [][]byte
 	off := 0
 	for first := true; first || off < len(data); first = false {
-		n := s.cfg.MaxPayload
+		n := s.MaxPayload()
 		if first {
 			n -= len(hdr)
 		}

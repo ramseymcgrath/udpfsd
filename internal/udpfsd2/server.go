@@ -1,0 +1,309 @@
+// Package udpfsd2 is the UDPFS server over the UDPRDMA v2 transport:
+// sessions keyed by session_id that survive address changes and outages,
+// pipelined request handling and exactly-once writes.
+package udpfsd2
+
+import (
+	"errors"
+	"log"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pcm720/udpfsd/udpfs"
+	"github.com/pcm720/udpfsd/udprdma2"
+)
+
+// Config configures a Server. Zero values take the defaults noted.
+type Config struct {
+	DiscoveryAddr string // HELLO listen address; default ":62976"
+	DataAddr      string // DATA/ACK (and HELLO) address; default ":62977"
+	FS            udpfs.PositionalFS
+	// MaxPayload caps the negotiated payload: a HELLO probing P is answered
+	// only if P <= MaxPayload. Default 1408.
+	MaxPayload int
+	// DeadPeer is the per-session dead-peer deadline for replies; default
+	// 60 s. After it fires, the session (and its handles) stays until
+	// IdleTTL and a HELLO with the same session_id resumes it.
+	DeadPeer time.Duration
+	// IdleTTL drops a session, closing the handles it owns, after this long
+	// without a packet from its client; default 1 h.
+	IdleTTL time.Duration
+	// QueuedReplies bounds replies handed to the transport per session (one
+	// streaming, the rest queued behind it so the next starts at once);
+	// default 2.
+	QueuedReplies int
+	Verbose       bool
+}
+
+// Stats are server-wide counters.
+type Stats struct {
+	Sessions      int    // live sessions
+	Resets        uint64 // HELLOs that reset a session to a new epoch
+	Rebinds       uint64 // HELLOs that moved a session to a new address
+	Resumes       uint64 // HELLOs for an existing session (resumed=1)
+	DeadPeers     uint64 // replies abandoned to the dead-peer deadline
+	WriteDups     uint64 // re-issued mutating requests answered without re-executing
+	WritesApplied uint64 // writes applied to the file system
+}
+
+type counters struct {
+	resets, rebinds, resumes, deadPeers, writeDups, writesApplied atomic.Uint64
+}
+
+// Server is a v2 UDPFS server.
+type Server struct {
+	cfg        Config
+	disc, data *net.UDPConn
+
+	mu     sync.Mutex
+	peers  map[uint32]*peer // by session_id
+	byAddr map[string]*peer // by current client address
+
+	handles handleTable
+	stats   counters
+	done    chan struct{}
+	wg      sync.WaitGroup
+	once    sync.Once
+}
+
+// New binds the sockets and starts serving.
+func New(cfg Config) (*Server, error) {
+	if cfg.FS == nil {
+		return nil, errors.New("udpfsd2: Config.FS is required")
+	}
+	if cfg.DiscoveryAddr == "" {
+		cfg.DiscoveryAddr = ":62976"
+	}
+	if cfg.DataAddr == "" {
+		cfg.DataAddr = ":62977"
+	}
+	if cfg.MaxPayload <= 0 {
+		cfg.MaxPayload = 1408
+	}
+	if cfg.DeadPeer <= 0 {
+		cfg.DeadPeer = 60 * time.Second
+	}
+	if cfg.IdleTTL <= 0 {
+		cfg.IdleTTL = time.Hour
+	}
+	if cfg.QueuedReplies <= 0 {
+		cfg.QueuedReplies = 2
+	}
+	s := &Server{
+		cfg:     cfg,
+		peers:   map[uint32]*peer{},
+		byAddr:  map[string]*peer{},
+		handles: handleTable{m: map[int32]*handleEntry{}},
+		done:    make(chan struct{}),
+	}
+	var err error
+	if s.disc, err = listen(cfg.DiscoveryAddr); err != nil {
+		return nil, err
+	}
+	if s.data, err = listen(cfg.DataAddr); err != nil {
+		s.disc.Close()
+		return nil, err
+	}
+	s.wg.Add(3)
+	go s.readLoop(s.disc)
+	go s.readLoop(s.data)
+	go s.janitor()
+	log.Printf("udpfsd2: v2 server on %s (discovery) / %s (data), dead peer %v, idle TTL %v",
+		s.disc.LocalAddr(), s.data.LocalAddr(), cfg.DeadPeer, cfg.IdleTTL)
+	return s, nil
+}
+
+func listen(addr string) (*net.UDPConn, error) {
+	a, err := net.ResolveUDPAddr("udp4", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := net.ListenUDP("udp4", a)
+	if err != nil {
+		return nil, err
+	}
+	c.SetReadBuffer(4 << 20)
+	c.SetWriteBuffer(4 << 20)
+	return c, nil
+}
+
+func (s *Server) DiscoveryAddr() *net.UDPAddr { return s.disc.LocalAddr().(*net.UDPAddr) }
+func (s *Server) DataAddr() *net.UDPAddr      { return s.data.LocalAddr().(*net.UDPAddr) }
+
+// Stats returns a snapshot of the server counters.
+func (s *Server) Stats() Stats {
+	s.mu.Lock()
+	n := len(s.peers)
+	s.mu.Unlock()
+	return Stats{
+		Sessions:      n,
+		Resets:        s.stats.resets.Load(),
+		Rebinds:       s.stats.rebinds.Load(),
+		Resumes:       s.stats.resumes.Load(),
+		DeadPeers:     s.stats.deadPeers.Load(),
+		WriteDups:     s.stats.writeDups.Load(),
+		WritesApplied: s.stats.writesApplied.Load(),
+	}
+}
+
+// Close stops the server and closes every session and handle.
+func (s *Server) Close() {
+	s.once.Do(func() {
+		close(s.done)
+		s.disc.Close()
+		s.data.Close()
+		s.mu.Lock()
+		peers := make([]*peer, 0, len(s.peers))
+		for _, p := range s.peers {
+			peers = append(peers, p)
+		}
+		s.peers, s.byAddr = map[uint32]*peer{}, map[string]*peer{}
+		s.mu.Unlock()
+		for _, p := range peers {
+			p.close()
+			s.closeOwned(p.id)
+		}
+		s.wg.Wait()
+	})
+}
+
+func (s *Server) readLoop(c *net.UDPConn) {
+	defer s.wg.Done()
+	buf := make([]byte, 65536)
+	for {
+		n, addr, err := c.ReadFromUDP(buf)
+		if err != nil {
+			select {
+			case <-s.done:
+				return
+			default:
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		s.onPacket(buf[:n], addr)
+	}
+}
+
+func (s *Server) onPacket(b []byte, addr *net.UDPAddr) {
+	if len(b) < 2 {
+		return
+	}
+	switch b[0] & 0xF {
+	case udprdma2.TypeHello:
+		typ, _, v, err := udprdma2.Parse(b)
+		if err != nil || typ != udprdma2.TypeHello {
+			return
+		}
+		s.onHello(v.(udprdma2.Hello), len(b), addr)
+	case udprdma2.TypeData, udprdma2.TypeAck:
+		s.mu.Lock()
+		p := s.byAddr[addr.String()]
+		s.mu.Unlock()
+		if p != nil {
+			p.lastRx.Store(time.Now().UnixNano())
+			p.sess.OnPacket(b) // copies what it keeps; never blocks
+		}
+	}
+}
+
+// onHello creates, resumes or rebinds a session (see the wire spec,
+// "Transport rules").
+func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
+	if h.ServiceID != udprdma2.ServiceID || h.Version != udprdma2.Version {
+		return
+	}
+	// MTU probe: answer only if the payload fits our cap and the padding
+	// really arrived (pktLen, not pad_len, is what crossed the path).
+	p := int(h.MaxPayload)
+	if p < 64 || p > s.cfg.MaxPayload || pktLen < udprdma2.DataHdrLen+p {
+		return
+	}
+	a := *addr
+	s.mu.Lock()
+	pr, existed := s.peers[h.SessionID]
+	if !existed {
+		pr = s.newPeer(h.SessionID, &a, h.Epoch, p)
+		s.peers[h.SessionID] = pr
+		s.byAddr[a.String()] = pr
+		s.mu.Unlock()
+		if s.cfg.Verbose {
+			log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
+		}
+	} else {
+		old := pr.addr.Load()
+		if old.String() != a.String() {
+			if s.byAddr[old.String()] == pr {
+				delete(s.byAddr, old.String())
+			}
+			pr.addr.Store(&a)
+			s.stats.rebinds.Add(1)
+			log.Printf("udpfsd2: session %08x rebound %s -> %s", h.SessionID, old, &a)
+		}
+		s.byAddr[a.String()] = pr
+		s.mu.Unlock()
+		s.stats.resumes.Add(1)
+		pr.hello(h.Epoch, p)
+	}
+	pr.lastRx.Store(time.Now().UnixNano())
+	ack := udprdma2.MarshalHello(udprdma2.Hello{
+		Ack:          true,
+		ServiceID:    udprdma2.ServiceID,
+		Version:      udprdma2.Version,
+		SessionID:    h.SessionID,
+		MaxPayload:   uint16(p),
+		Flags:        boolFlag(existed),
+		ServerWindow: udprdma2.MaxWindow,
+		Epoch:        h.Epoch,
+	})
+	s.data.WriteToUDP(ack, &a)
+}
+
+func boolFlag(b bool) uint16 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// janitor drops sessions idle for longer than IdleTTL.
+func (s *Server) janitor() {
+	defer s.wg.Done()
+	every := s.cfg.IdleTTL / 4
+	every = max(min(every, 30*time.Second), 10*time.Millisecond)
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		cutoff := time.Now().Add(-s.cfg.IdleTTL).UnixNano()
+		var idle []*peer
+		s.mu.Lock()
+		for id, p := range s.peers {
+			if p.lastRx.Load() < cutoff {
+				idle = append(idle, p)
+				delete(s.peers, id)
+				if a := p.addr.Load(); s.byAddr[a.String()] == p {
+					delete(s.byAddr, a.String())
+				}
+			}
+		}
+		s.mu.Unlock()
+		for _, p := range idle {
+			log.Printf("udpfsd2: session %08x idle for %v, closing it and its handles", p.id, s.cfg.IdleTTL)
+			p.close()
+			s.closeOwned(p.id)
+		}
+	}
+}

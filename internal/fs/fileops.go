@@ -123,6 +123,9 @@ func (s *Backend) Read(handle int32, size uint32, readBuffer []byte) (int32, []b
 	if f == nil {
 		return 0, nil, os.ErrInvalid
 	}
+	if uint64(size) > uint64(len(readBuffer)) {
+		return 0, nil, udpfs.Errno(-udpfs.EINVAL)
+	}
 	f.Lock()
 	defer f.Unlock()
 
@@ -337,6 +340,9 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 		sectorSize = 512
 	}
 
+	if int(sectorCount)*sectorSize > len(readBuffer) {
+		return nil, udpfs.Errno(-udpfs.EINVAL)
+	}
 	_, err := f.Seek(sectorNr*int64(sectorSize), io.SeekStart)
 	if err != nil {
 		return nil, err

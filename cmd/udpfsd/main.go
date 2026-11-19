@@ -15,7 +15,9 @@ import (
 	"github.com/pcm720/udpfsd/internal/fs"
 	"github.com/pcm720/udpfsd/internal/fs/compression"
 	"github.com/pcm720/udpfsd/internal/udpfsd"
+	"github.com/pcm720/udpfsd/internal/udpfsd2"
 	"github.com/pcm720/udpfsd/udprdma"
+	"github.com/pcm720/udpfsd/udprdma2"
 )
 
 // Version is set at build time via -ldflags "-X main.Version=..."
@@ -35,8 +37,14 @@ var (
 	logMetricsPeriod     = flag.String("metrics-period", "", "Metric logging period in Go time.Duration format\nEnvironment variable: METRICS_PERIOD (default 1m = 1 minute)")
 	disableCompression   = flag.Bool("no-compression", false, fmt.Sprintf("Disable transparent decompression for %s\nEnvironment variable: NO_COMPRESSION", strings.Join(compression.GetSupportedFormats(), ", ")))
 	compressionCacheSize = flag.Int("compression-cache-size", 32, "Number of decompressed blocks to cache per file\nEnvironment variable: COMPRESSION_CACHE_SIZE")
-	peerTimeout          = flag.String("peer-timeout", "", "Time before inactive peer gets removed in Go time.Duration format\nEnvironment variable: PEER_TIMEOUT (default 1h = 1 hour)")
+	peerTimeout          = flag.String("peer-timeout", "", "Time before inactive peer gets removed in Go time.Duration format\nEnvironment variable: PEER_TIMEOUT (default 1h = 1 hour; v2: at least 10m)")
+	protoV2              = flag.Bool("v2", false, "Serve the UDPRDMA v2 protocol (WAN) instead of v1 (discovery port 62976, data :62977)\nEnvironment variable: PROTO=2")
+	deadPeer             = flag.String("dead-peer", "", "v2: time without ACK progress before a client counts as unreachable (its session is kept for resume)\nEnvironment variable: DEAD_PEER (default 60s)")
 )
+
+// minIdleTTL is the shortest v2 session idle TTL: handles must outlive a
+// client outage by at least this long.
+const minIdleTTL = 10 * time.Minute
 
 func main() {
 	flag.Usage = func() {
@@ -86,6 +94,11 @@ func main() {
 		}
 	}
 
+	if *protoV2 {
+		runV2(fsbackend, peerTimeoutDuration)
+		return
+	}
+
 	// Build server options
 	opts := []udpfsd.ServerOptFunc{
 		udpfsd.WithDiscoveryPort(*port),
@@ -115,7 +128,62 @@ func main() {
 	log.Printf("%s signal received, shutting down gracefully", <-sig)
 }
 
+func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
+	discPort := udprdma2.DiscoveryPort
+	if portSet {
+		discPort = *port
+	}
+	dataAddr := *bindIP
+	if dataAddr == "" {
+		dataAddr = fmt.Sprintf(":%d", udprdma2.DataPort)
+	}
+	if idleTTL == 0 {
+		idleTTL = time.Hour
+	}
+	if idleTTL < minIdleTTL {
+		log.Printf("peer timeout %v below the v2 minimum, using %v", idleTTL, minIdleTTL)
+		idleTTL = minIdleTTL
+	}
+	var dp time.Duration
+	if *deadPeer != "" {
+		var err error
+		if dp, err = time.ParseDuration(*deadPeer); err != nil {
+			log.Fatalf("bad dead-peer duration %q: %v", *deadPeer, err)
+		}
+	}
+	server, err := udpfsd2.New(udpfsd2.Config{
+		DiscoveryAddr: fmt.Sprintf(":%d", discPort),
+		DataAddr:      dataAddr,
+		FS:            fsbackend,
+		DeadPeer:      dp,
+		IdleTTL:       idleTTL,
+		Verbose:       *verbose,
+	})
+	if err != nil {
+		log.Fatalf("failed to start v2 server: %v", err)
+	}
+	defer server.Close()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	log.Printf("%s signal received, shutting down gracefully", <-sig)
+}
+
+// portSet records whether the discovery port came from -port or PORT
+// (otherwise v2 uses its own default).
+var portSet bool
+
 func loadEnvironment() {
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			portSet = true
+		}
+	})
+	if value := envVarLookup("proto", ""); value == "2" {
+		*protoV2 = true
+	}
+	if value := envVarLookup("dead-peer", *deadPeer); value != "" {
+		*deadPeer = value
+	}
 	// Apply environment variable overrides for flags
 	if value := envVarLookup("fsroot", *root); value != "" {
 		*root = value
@@ -126,6 +194,7 @@ func loadEnvironment() {
 	if value := envVarLookup("port", ""); value != "" {
 		if portVal, err := strconv.Atoi(value); err == nil {
 			*port = portVal
+			portSet = true
 		}
 	}
 	if value := envVarLookup("bind", *bindIP); value != "" {
