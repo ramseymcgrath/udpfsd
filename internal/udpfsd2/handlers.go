@@ -330,11 +330,26 @@ func (s *Server) closeHandle(h int32) int32 {
 	return 0
 }
 
-// releasePeer removes p from every handle's owners (session idle GC) and
-// closes the handles nobody else owns.
+// releasePeer removes p from every handle's owners (session idle GC,
+// eviction) and closes the handles nobody else owns. R27: a handle whose
+// last owner goes away passes to every live session from the same client
+// IP instead of closing. The EE loader's session (udpfs_ioman) opens the
+// ISO and the VMC and then goes quiet once the game runs; the in-game
+// session (udpfs_fhi) may not touch the VMC for longer than IdleTTL, and
+// the next save must not hit -EBADF. So a handle stays open while any live
+// session from the owning IP exists. s.mu is held across the transfer so a
+// live session is not dropped (and released) half way through it.
 func (s *Server) releasePeer(p *peer) {
+	ip := p.addr.Load().IP
 	t := &s.handles
 	var hs []int32
+	s.mu.Lock()
+	var heirs []*peer
+	for _, q := range s.peers {
+		if q != p && q.addr.Load().IP.Equal(ip) {
+			heirs = append(heirs, q)
+		}
+	}
 	t.mu.Lock()
 	for h, e := range t.m {
 		if _, ok := e.owners[p]; !ok {
@@ -342,11 +357,18 @@ func (s *Server) releasePeer(p *peer) {
 		}
 		delete(e.owners, p)
 		if len(e.owners) == 0 {
+			if len(heirs) > 0 {
+				for _, q := range heirs {
+					e.owners[q] = struct{}{}
+				}
+				continue
+			}
 			hs = append(hs, h)
 			delete(t.m, h)
 		}
 	}
 	t.mu.Unlock()
+	s.mu.Unlock()
 	for _, h := range hs {
 		s.cfg.FS.Close(h)
 	}

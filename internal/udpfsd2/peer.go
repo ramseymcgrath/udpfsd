@@ -69,6 +69,11 @@ type peer struct {
 	// nothing to resume. R22: every HELLO_ACK's resumed flag is exactly
 	// ran, for a reset and for a same-epoch duplicate alike.
 	ran atomic.Bool
+	// quiet is set when another session takes this session's client
+	// address (M4): the transport sends nothing until this session's next
+	// HELLO, so un-ACKed replies are not retransmitted at the new session's
+	// client for up to DeadPeer.
+	quiet atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -111,6 +116,9 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 		CC:              p.cc,
 		Epoch:           epoch,
 	}, func(b []byte) error {
+		if p.quiet.Load() {
+			return nil // displaced: see quiesce
+		}
 		n, err := s.data.WriteToUDP(b, p.addr.Load())
 		p.txBytes.Add(uint64(n))
 		return err
@@ -133,7 +141,11 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	switch d := epoch - p.epoch; {
+	d := epoch - p.epoch
+	if d < 128 {
+		p.quiet.Store(false) // our client is back (any answered HELLO)
+	}
+	switch {
 	case d == 0:
 		// Retransmission or another probe of the current epoch: re-answer.
 		// R22: resumed = whether this session has accepted any request.
@@ -152,6 +164,19 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	p.sess.Reset(epoch)
 	p.srv.stats.resets.Add(1)
 	return true, p.ran.Load()
+}
+
+// quiesce stops the transport of a session whose client address another
+// session took: replies being sent fail with ErrReset (so nothing is
+// retransmitted) and later sends go nowhere until this session's client
+// sends a HELLO again (the next reset re-sends what it still needs, as
+// after any stall resume). The session, its dedupe ring and its handle
+// ownership are kept.
+func (p *peer) quiesce() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.quiet.Store(true)
+	p.sess.Reset(p.epoch)
 }
 
 func (p *peer) close() {

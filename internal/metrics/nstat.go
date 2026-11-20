@@ -1,7 +1,9 @@
 package metrics
 
 import (
+	"context"
 	"errors"
+	"log"
 	"math"
 	"net"
 	"strconv"
@@ -71,6 +73,15 @@ const (
 	maxSessions    = 1024 // limiter-state entries kept; the stalest is evicted past it
 
 	maxGaugesPerDatagram = 64 // bounds sink writes per datagram; excess counted
+
+	// IOP chatter (every non-NSTAT line: udprdma stall/reconn events and
+	// udptty printf output) from live-session IPs goes to the server log as
+	// "ps2: <ip> <line>", at most logLinesPerSec per IP (burst as much),
+	// each line cut to maxLogLine bytes. Dropped lines are counted
+	// (NSTATStats.LogDropped, udpfsd.ps2_log_dropped) and the count is
+	// noted on the next line logged for that IP.
+	logLinesPerSec = 20
+	maxLogLine     = 200
 )
 
 // NSTATStats counts datagrams and keys the listener dropped.
@@ -79,6 +90,14 @@ type NSTATStats struct {
 	KeysDropped   uint64 // keys dropped by the per-session distinct-key cap
 	Unterminated  uint64 // trailing NSTAT lines discarded for lacking '\n'
 	GaugesDropped uint64 // gauges beyond the per-datagram cap
+	LogDropped    uint64 // non-NSTAT lines not logged (per-IP line rate)
+}
+
+// logBucket is the per-IP token bucket for logged lines.
+type logBucket struct {
+	tokens  float64
+	last    time.Time
+	dropped uint64 // since the last logged line
 }
 
 type sessState struct {
@@ -93,8 +112,11 @@ type NSTATListener struct {
 	wg   sync.WaitGroup
 	sink Sink
 
+	logf func(format string, args ...any)
+
 	mu       sync.Mutex
 	sessions map[string]*sessState
+	logRate  map[string]*logBucket // by source IP
 	stats    NSTATStats
 }
 
@@ -166,18 +188,94 @@ func (l *NSTATListener) allowKey(sess, key string) bool {
 	return true
 }
 
+// admitLog applies the per-IP line rate to one non-NSTAT line. It returns
+// whether to log it and how many lines were dropped since the last one
+// logged.
+func (l *NSTATListener) admitLog(ip string, now time.Time) (ok bool, skipped uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.logRate[ip]
+	if b == nil {
+		if len(l.logRate) >= maxSessions {
+			var old string
+			var oldT time.Time
+			for k, v := range l.logRate {
+				if old == "" || v.last.Before(oldT) {
+					old, oldT = k, v.last
+				}
+			}
+			delete(l.logRate, old)
+		}
+		b = &logBucket{tokens: logLinesPerSec, last: now}
+		l.logRate[ip] = b
+	}
+	b.tokens = min(logLinesPerSec, b.tokens+now.Sub(b.last).Seconds()*logLinesPerSec)
+	b.last = now
+	if b.tokens < 1 {
+		b.dropped++
+		l.stats.LogDropped++
+		return false, 0
+	}
+	b.tokens--
+	skipped, b.dropped = b.dropped, 0
+	return true, skipped
+}
+
+// logLine logs one IOP chatter line from ip (see logLinesPerSec).
+func (l *NSTATListener) logLine(ip, line string) {
+	line = strings.TrimRight(line, "\r\n\x00")
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	ok, skipped := l.admitLog(ip, time.Now())
+	if !ok {
+		l.sink.Count("udpfsd.ps2_log_dropped", 1)
+		return
+	}
+	cut := ""
+	if len(line) > maxLogLine {
+		line, cut = line[:maxLogLine], "...(cut)"
+	}
+	// Control bytes from the PS2 never reach the log as-is.
+	line = strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' || r == 0x7f {
+			return '.'
+		}
+		return r
+	}, line)
+	if skipped > 0 {
+		l.logf("ps2: %s %s%s (%d lines dropped before this, rate limit)", ip, line, cut, skipped)
+		return
+	}
+	l.logf("ps2: %s %s%s", ip, line, cut)
+}
+
 // ListenNSTAT binds addr. lookup maps a source IP (the port is ignored) to
 // the hex session id of a live session; datagrams from other IPs are dropped.
+// NSTAT lines become gauges; every other line (IOP events and udptty printf
+// output) is logged as "ps2: <ip> <line>", rate limited per IP.
+//
+// The socket is bound with SO_REUSEADDR so a debug listener (e.g. a second
+// "socat -u UDP-RECV:18194,reuseaddr -") can share the port: udptty
+// broadcasts, and a broadcast datagram is delivered to every socket bound
+// to the port. SO_REUSEPORT is deliberately not set: on Linux it load
+// balances unicast datagrams across the sockets in the group, so a debug
+// listener would steal NSTAT lines sent to the server unicast.
 func ListenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), sink Sink) (*NSTATListener, error) {
-	a, err := net.ResolveUDPAddr("udp4", addr)
+	return listenNSTAT(addr, lookup, sink, log.Printf)
+}
+
+func listenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), sink Sink, logf func(string, ...any)) (*NSTATListener, error) {
+	if _, err := net.ResolveUDPAddr("udp4", addr); err != nil {
+		return nil, err
+	}
+	lc := net.ListenConfig{Control: reuseAddrControl}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", addr)
 	if err != nil {
 		return nil, err
 	}
-	c, err := net.ListenUDP("udp4", a)
-	if err != nil {
-		return nil, err
-	}
-	l := &NSTATListener{conn: c, sink: sink, sessions: map[string]*sessState{}}
+	c := pc.(*net.UDPConn)
+	l := &NSTATListener{conn: c, sink: sink, logf: logf, sessions: map[string]*sessState{}, logRate: map[string]*logBucket{}}
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
@@ -204,13 +302,18 @@ func ListenNSTAT(addr string, lookup func(ip net.IP) (session string, ok bool), 
 				data, tail = data[:k+1], data[k+1:]
 			}
 			var recs []map[string]float64
+			ip := src.IP.String()
 			for _, line := range strings.Split(data, "\n") {
 				if m, ok := ParseNSTAT(strings.TrimSuffix(line, "\r")); ok {
 					recs = append(recs, m)
+				} else if !strings.Contains(line, "NSTAT ") {
+					l.logLine(ip, line)
 				}
 			}
 			if strings.Contains(tail, "NSTAT ") {
 				l.drop("unterminated", 1) // truncated or split line (R15)
+			} else {
+				l.logLine(ip, tail) // a printf without '\n' is still worth seeing
 			}
 			if len(recs) == 0 {
 				continue

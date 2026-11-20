@@ -287,7 +287,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		return
 	}
 	a := *addr
-	var evict *peer
+	var evict, displaced *peer
 	s.mu.Lock()
 	pr, existed := s.peers[h.SessionID]
 	resumed := false // a new session is fresh (R22)
@@ -298,7 +298,7 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		}
 		pr = s.newPeer(h.SessionID, &a, h.Epoch, p)
 		s.peers[h.SessionID] = pr
-		s.byAddr[a.String()] = pr
+		displaced = s.takeAddrLocked(pr, &a)
 		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
 		if s.cfg.Verbose {
@@ -323,10 +323,17 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 			s.stats.rebinds.Add(1)
 			log.Printf("udpfsd2: session %08x rebound %s -> %s", h.SessionID, old, &a)
 		}
-		s.byAddr[a.String()] = pr
+		displaced = s.takeAddrLocked(pr, &a)
 		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
 		s.stats.resumes.Add(1)
+	}
+	if displaced != nil {
+		// The address now belongs to another session: stop the old one
+		// from sending there (M4). It keeps its handles (R27) and resumes
+		// with its next HELLO.
+		log.Printf("udpfsd2: session %08x displaced from %s by session %08x; quiescing it", displaced.id, &a, h.SessionID)
+		displaced.quiesce()
 	}
 	if evict != nil {
 		s.stats.evicted.Add(1)
@@ -348,6 +355,18 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		PadLen:       uint32(p - 8),
 	})
 	s.data.WriteToUDP(ack, &a)
+}
+
+// takeAddrLocked maps a to pr and returns the session that held a before
+// (nil if none or pr itself). s.mu held.
+func (s *Server) takeAddrLocked(pr *peer, a *net.UDPAddr) *peer {
+	k := a.String()
+	old := s.byAddr[k]
+	s.byAddr[k] = pr
+	if old == pr {
+		return nil
+	}
+	return old
 }
 
 // oldestLocked returns the session idle longest. s.mu held.
