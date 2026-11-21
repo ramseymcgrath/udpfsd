@@ -176,7 +176,11 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		count := int(le.Uint16(fixed[2:]))
 		sector := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
 		ss := fsys.SectorSize(h)
-		return s.readAt(h, sector*int64(ss), count*ss)
+		r := s.readAt(h, sector*int64(ss), count*ss)
+		if fixed[1]&udpfs.BreadWantSum != 0 && len(r.data) > 0 {
+			r.hdr = udpfs.PackResultReplySum(int32(len(r.data)), r.data)
+		}
+		return r
 	case udpfs.MsgBwriteReq:
 		if len(hdr) < 16 {
 			return errReply(t, -udpfs.EINVAL)

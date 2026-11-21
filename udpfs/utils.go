@@ -98,6 +98,44 @@ func PackResultReply(result int32) []byte {
 	return b
 }
 
+// BreadWantSum is the BREAD_REQ reserved-byte (offset 1) flag asking for a
+// data checksum in the reply (the PS2's read-ahead fills set it).
+const BreadWantSum = 0x01
+
+// Sum24 is the block checksum the PS2 read-ahead verifies (rp_sum24 in
+// neutrino iop/udpfs/src/v2/rapath.c): a Fletcher sum over little-endian
+// 32-bit words (a tail of len%4 bytes counts as a zero-padded word),
+// folded to 24 bits and never 0 (0 on the wire = no checksum).
+func Sum24(data []byte) uint32 {
+	var a, b uint32
+	n := len(data) &^ 3
+	for i := 0; i < n; i += 4 {
+		a += binary.LittleEndian.Uint32(data[i:])
+		b += a
+	}
+	if r := len(data) - n; r > 0 {
+		var t [4]byte
+		copy(t[:], data[n:])
+		a += binary.LittleEndian.Uint32(t[:])
+		b += a
+	}
+	v := a ^ b
+	v = (v ^ v>>24) & 0xFFFFFF
+	if v == 0 {
+		v = 0xFFFFFF
+	}
+	return v
+}
+
+// PackResultReplySum is PackResultReply with Sum24(data) in the three
+// reserved bytes.
+func PackResultReplySum(result int32, data []byte) []byte {
+	b := PackResultReply(result)
+	v := Sum24(data)
+	b[1], b[2], b[3] = byte(v), byte(v>>8), byte(v>>16)
+	return b
+}
+
 // PackWriteDone builds WRITE_DONE payload.
 func PackWriteDone(result int32) []byte {
 	b := make([]byte, 8)
