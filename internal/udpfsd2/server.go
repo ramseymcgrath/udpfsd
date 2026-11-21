@@ -36,6 +36,9 @@ type Config struct {
 	// default 8 (R19: a slot is held until its reply is fully ACKed, so at
 	// WAN RTTs this caps pipelined reads at QueuedReplies x size per RTT).
 	QueuedReplies int
+	// MaxBurst caps DATA packets sent back to back to one client (see
+	// udprdma2.Config.MaxBurst); default 8, negative disables the cap.
+	MaxBurst int
 	// MaxSessions caps live sessions; a HELLO for a new session beyond it
 	// evicts the session idle longest. Default 32.
 	MaxSessions int
@@ -120,6 +123,11 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = time.Hour
+	}
+	if cfg.MaxBurst == 0 {
+		cfg.MaxBurst = 8
+	} else if cfg.MaxBurst < 0 {
+		cfg.MaxBurst = 0
 	}
 	if cfg.QueuedReplies <= 0 {
 		cfg.QueuedReplies = 8

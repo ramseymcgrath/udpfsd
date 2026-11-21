@@ -115,6 +115,7 @@ func (s *Server) newPeer(id uint32, addr *net.UDPAddr, epoch uint8, maxPayload i
 		DeliverUnposted: true,
 		CC:              p.cc,
 		Epoch:           epoch,
+		MaxBurst:        s.cfg.MaxBurst,
 	}, func(b []byte) error {
 		if p.quiet.Load() {
 			return nil // displaced: see quiesce

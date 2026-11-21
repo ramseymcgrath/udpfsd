@@ -42,6 +42,7 @@ var (
 	protoV2              = flag.Bool("v2", false, "Serve the UDPRDMA v2 protocol (WAN) instead of v1 (discovery port 62976, data :62977)\nEnvironment variable: PROTO=2")
 	deadPeer             = flag.String("dead-peer", "", "v2: time without ACK progress before a client counts as unreachable (its session is kept for resume)\nEnvironment variable: DEAD_PEER (default 60s)")
 	queuedReplies        = flag.Int("queued-replies", 0, "v2: replies handed to the transport per session (0 = server default, 8); each slot is held until its reply is fully ACKed, so at WAN RTTs this bounds pipelined READ throughput\nEnvironment variable: QUEUED_REPLIES")
+	maxBurst             = flag.Int("max-burst", 0, "v2: DATA packets sent back to back to one client (0 = server default, 8; negative = no cap). The PS2 adapter's receive FIFO holds about 12 packets\nEnvironment variable: MAX_BURST")
 	nstatPort            = flag.Int("nstat-port", 18194, "v2: UDP port receiving the PS2's NSTAT lines (udptty broadcast), forwarded as ps2.client.<key> metrics, other IOP lines logged as \"ps2: <ip> ...\"; 0 disables\nEnvironment variable: NSTAT_PORT")
 )
 
@@ -176,6 +177,7 @@ func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
 		DeadPeer:      dp,
 		IdleTTL:       idleTTL,
 		QueuedReplies: *queuedReplies,
+		MaxBurst:      *maxBurst,
 		Verbose:       *verbose,
 	})
 	if err != nil {
@@ -218,6 +220,11 @@ func loadEnvironment() {
 	if value := envVarLookup("queued-replies", ""); value != "" {
 		if v, err := strconv.Atoi(value); err == nil {
 			*queuedReplies = v
+		}
+	}
+	if value := envVarLookup("max-burst", ""); value != "" {
+		if v, err := strconv.Atoi(value); err == nil {
+			*maxBurst = v
 		}
 	}
 	if value := envVarLookup("dead-peer", *deadPeer); value != "" {

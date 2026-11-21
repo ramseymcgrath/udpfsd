@@ -109,6 +109,13 @@ type Config struct {
 	// Incoming(); false (client) drops it un-ACKed so the peer retransmits.
 	DeliverUnposted bool
 	Epoch           uint8 // initial session epoch (normally set by Reset on HELLO)
+	// MaxBurst caps how many new DATA packets go out back to back (0 = no
+	// cap). The PS2's network adapter has a 16 KiB receive FIFO (about 12
+	// full packets); v1 never had more than 8 packets outstanding. With a
+	// cap the pacer bucket never holds more than MaxBurst tokens, and the
+	// flight before the first RTT sample is paced at MaxBurst per paceBurst
+	// instead of going out unpaced.
+	MaxBurst int
 }
 
 // RecvResult completes a PostRecv: N data bytes and HdrN header bytes were
@@ -649,10 +656,14 @@ func (s *Session) window() int {
 }
 
 func (s *Session) pacingRate() float64 {
-	if s.cfg.CC == nil {
-		return 0
+	var r float64
+	if s.cfg.CC != nil {
+		r = s.cfg.CC.PacingRate()
 	}
-	return s.cfg.CC.PacingRate()
+	if r <= 0 && s.cfg.MaxBurst > 0 {
+		r = float64(s.cfg.MaxBurst) / paceBurst.Seconds()
+	}
+	return r
 }
 
 // refill adds tokens for the time since the last refill at rate and caps
@@ -663,6 +674,9 @@ func (s *Session) refill(now time.Time, rate float64) {
 		return
 	}
 	burst := math.Max(paceMinBurst, rate*paceBurst.Seconds())
+	if mb := float64(s.cfg.MaxBurst); mb > 0 && burst > mb {
+		burst = math.Max(paceMinBurst, mb)
+	}
 	if s.paceLast.IsZero() {
 		s.paceTokens = burst
 	} else if d := now.Sub(s.paceLast); d > 0 {
