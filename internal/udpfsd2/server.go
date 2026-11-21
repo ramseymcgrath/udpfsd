@@ -309,9 +309,8 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		displaced = s.takeAddrLocked(pr, &a)
 		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
-		if s.cfg.Verbose {
-			log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
-		}
+		// Always logged (one line per connection): who connected and when.
+		log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
 	} else {
 		// Epochs only move forward (serial arithmetic, half window 128):
 		// a delayed HELLO from an older epoch is ignored, not answered.
