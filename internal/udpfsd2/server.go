@@ -5,6 +5,7 @@ package udpfsd2
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"sync"
@@ -50,6 +51,10 @@ type Config struct {
 	// StallAfter is how long outstanding requests may go without progress
 	// before udpfsd.stall counts an episode; default 1 s.
 	StallAfter time.Duration
+	// Keys, when not nil, makes the server answer only HELLOs signed with
+	// the key of the device they name (udprdma2.SignHello); all others are
+	// ignored without an answer. nil accepts every HELLO (a trusted LAN).
+	Keys udprdma2.KeySet
 	// NSTATAddr, when set, binds a UDP listener forwarding the PS2's NSTAT
 	// lines (from IPs with a live session) as ps2.client.<key> gauges.
 	NSTATAddr string
@@ -80,11 +85,14 @@ type Stats struct {
 	// (they still run, in arrival order).
 	MutatingOverlap uint64
 	Evicted         uint64 // sessions evicted by MaxSessions
+	AuthRejected    uint64 // HELLOs ignored: unsigned, unknown device or bad tag
 }
 
 type counters struct {
 	resets, rebinds, resumes, deadPeers, writeDups, writesApplied atomic.Uint64
 	reissuesDropped, mutatingOverlap, evicted                     atomic.Uint64
+	authRejected                                                  atomic.Uint64
+	authLogged                                                    atomic.Int64 // UnixNano of the last rejection logged
 }
 
 // Server is a v2 UDPFS server.
@@ -201,6 +209,7 @@ func (s *Server) Stats() Stats {
 		Sessions:      n,
 		Resets:        s.stats.resets.Load(),
 		Rebinds:       s.stats.rebinds.Load(),
+		AuthRejected:  s.stats.authRejected.Load(),
 		Resumes:       s.stats.resumes.Load(),
 		DeadPeers:     s.stats.deadPeers.Load(),
 		WriteDups:     s.stats.writeDups.Load(),
@@ -270,7 +279,7 @@ func (s *Server) onPacket(b []byte, addr *net.UDPAddr) {
 		if err != nil || typ != udprdma2.TypeHello {
 			return
 		}
-		s.onHello(v.(udprdma2.Hello), len(b), addr)
+		s.onHello(v.(udprdma2.Hello), b, addr)
 	case udprdma2.TypeData, udprdma2.TypeAck:
 		s.mu.Lock()
 		p := s.byAddr[addr.String()]
@@ -284,9 +293,27 @@ func (s *Server) onPacket(b []byte, addr *net.UDPAddr) {
 
 // onHello creates, resumes or rebinds a session (see the wire spec,
 // "Transport rules" and "UDPFS over v2").
-func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
+func (s *Server) onHello(h udprdma2.Hello, pkt []byte, addr *net.UDPAddr) {
 	if h.ServiceID != udprdma2.ServiceID || h.Version != udprdma2.Version {
 		return
+	}
+	pktLen := len(pkt)
+	dev, signed := udprdma2.HelloDevice(pkt)
+	if s.cfg.Keys != nil {
+		// No answer of any kind: a stranger learns nothing, not even that
+		// a server is here.
+		why := ""
+		if !signed {
+			why = "not signed"
+		} else if key := s.cfg.Keys[dev]; key == nil {
+			why = "unknown device " + dev.String()
+		} else if !udprdma2.VerifyHello(pkt, key) {
+			why = "wrong key for device " + dev.String()
+		}
+		if why != "" {
+			s.rejectHello(addr, why)
+			return
+		}
 	}
 	// MTU probe: answer only if the payload fits our cap and the padding
 	// really arrived (pktLen, not pad_len, is what crossed the path).
@@ -299,18 +326,30 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 	s.mu.Lock()
 	pr, existed := s.peers[h.SessionID]
 	resumed := false // a new session is fresh (R22)
+	if existed && s.cfg.Keys != nil && pr.dev != dev {
+		// A session stays with the device that opened it: another
+		// device's key does not let it take the session over.
+		s.mu.Unlock()
+		s.rejectHello(addr, fmt.Sprintf("session %08x belongs to device %s, not %s", h.SessionID, pr.dev, dev))
+		return
+	}
 	if !existed {
 		if len(s.peers) >= s.cfg.MaxSessions {
 			evict = s.oldestLocked()
 			s.dropLocked(evict)
 		}
 		pr = s.newPeer(h.SessionID, &a, h.Epoch, p)
+		pr.dev = dev
 		s.peers[h.SessionID] = pr
 		displaced = s.takeAddrLocked(pr, &a)
 		pr.lastRx.Store(time.Now().UnixNano())
 		s.mu.Unlock()
 		// Always logged (one line per connection): who connected and when.
-		log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
+		if s.cfg.Keys != nil {
+			log.Printf("udpfsd2: new session %08x from %s, device %s (payload %d, epoch %d)", h.SessionID, &a, dev, p, h.Epoch)
+		} else {
+			log.Printf("udpfsd2: new session %08x from %s (payload %d, epoch %d)", h.SessionID, &a, p, h.Epoch)
+		}
 	} else {
 		// Epochs only move forward (serial arithmetic, half window 128):
 		// a delayed HELLO from an older epoch is ignored, not answered.
@@ -362,6 +401,18 @@ func (s *Server) onHello(h udprdma2.Hello, pktLen int, addr *net.UDPAddr) {
 		PadLen:       uint32(p - 8),
 	})
 	s.data.WriteToUDP(ack, &a)
+}
+
+// rejectHello counts an ignored HELLO and logs it, at most one line per 10 s
+// (the port may face the internet).
+func (s *Server) rejectHello(addr *net.UDPAddr, why string) {
+	n := s.stats.authRejected.Add(1)
+	now := time.Now().UnixNano()
+	last := s.stats.authLogged.Load()
+	if now-last < int64(10*time.Second) || !s.stats.authLogged.CompareAndSwap(last, now) {
+		return
+	}
+	log.Printf("udpfsd2: ignored HELLO from %s: %s (%d ignored so far)", addr, why, n)
 }
 
 // takeAddrLocked maps a to pr and returns the session that held a before

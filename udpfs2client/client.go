@@ -48,6 +48,10 @@ type Options struct {
 	// DeadPeer for the client's transport; default 60 s. Requests are
 	// re-issued after a resume either way.
 	DeadPeer time.Duration
+	// Key, when set (udprdma2.AuthKeyLen bytes), signs every HELLO as
+	// Device, for a server that requires keys.
+	Key    []byte
+	Device udprdma2.DeviceID
 }
 
 // Handle is a server file handle.
@@ -151,6 +155,9 @@ func Dial(serverAddr string, sessionID uint32, opts Options) (*Client, error) {
 	}
 	if opts.DeadPeer <= 0 {
 		opts.DeadPeer = 60 * time.Second
+	}
+	if opts.Key != nil && len(opts.Key) != udprdma2.AuthKeyLen {
+		return nil, fmt.Errorf("udpfs2client: key must be %d bytes", udprdma2.AuthKeyLen)
 	}
 	da, err := net.ResolveUDPAddr("udp4", serverAddr)
 	if err != nil {
@@ -265,6 +272,15 @@ func (c *Client) readLoop(conn *net.UDPConn) {
 }
 
 func (c *Client) hello(payload int, epoch uint8) []byte {
+	b := c.helloUnsigned(payload, epoch)
+	if c.opts.Key != nil {
+		// Dial checked the key length; the padding always has room.
+		udprdma2.SignHello(b, c.opts.Key, c.opts.Device)
+	}
+	return b
+}
+
+func (c *Client) helloUnsigned(payload int, epoch uint8) []byte {
 	return udprdma2.MarshalHello(udprdma2.Hello{
 		ServiceID:  udprdma2.ServiceID,
 		Version:    udprdma2.Version,

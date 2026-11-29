@@ -12,10 +12,13 @@ import (
 
 	"github.com/pcm720/udpfsd/udpfs"
 	"github.com/pcm720/udpfsd/udpfs2client"
+	"github.com/pcm720/udpfsd/udprdma2"
 )
 
 func main() {
 	server := flag.String("server", "127.0.0.1:62976", "server discovery address")
+	key := flag.String("key", "", "key to sign in with (32 hex digits), for a server started with -keys")
+	mac := flag.String("mac", "", "with -key: the device (MAC address) the key belongs to")
 	chunk := flag.Int("chunk", 64<<10, "bytes per READ")
 	depth := flag.Int("depth", 4, "outstanding READs")
 	size := flag.Int64("size", 0, "bytes to read (0 = whole file)")
@@ -33,7 +36,17 @@ func main() {
 	// fixed id would take over another client's session and handles.
 	sid := udpfs2client.NewSessionID()
 	fmt.Printf("session_id %08x\n", sid)
-	c, err := udpfs2client.Dial(*server, sid, udpfs2client.Options{})
+	var opts udpfs2client.Options
+	var err error
+	if *key != "" {
+		if opts.Key, err = udprdma2.ParseKey(*key); err != nil {
+			log.Fatal(err)
+		}
+		if opts.Device, err = udprdma2.DeviceIDFromMAC(*mac); err != nil {
+			log.Fatal(err)
+		}
+	}
+	c, err := udpfs2client.Dial(*server, sid, opts)
 	if err != nil {
 		log.Fatal(err)
 	}
