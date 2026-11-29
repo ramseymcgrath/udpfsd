@@ -184,3 +184,32 @@ func TestReplayedHelloDoesNotMoveSession(t *testing.T) {
 		t.Fatalf("owner's retransmitted HELLO not answered: %v", err)
 	}
 }
+
+// A "*" key lets in any device that signs with it, still not an unsigned
+// client or a wrong key, and a device with its own line must use its own.
+func TestAnyDeviceKey(t *testing.T) {
+	e := newEnv(t, Config{Keys: udprdma2.KeySet{udprdma2.AnyDevice: keyA, devB: keyB}})
+	e.file(t, "game.iso", randBytes(9, 10_000))
+	stranger := udprdma2.DeviceID{1, 2, 3, 4, 5, 6}
+
+	for name, opts := range map[string]udpfs2client.Options{
+		"unsigned":                {},
+		"wrong key":               {Key: keyB, Device: stranger},
+		"shared key, own-key dev": {Key: keyA, Device: devB},
+	} {
+		if c, err := tryDial(e, 0x100, opts); err == nil {
+			c.Close()
+			t.Fatalf("%s: connected", name)
+		}
+	}
+	for i, dev := range []udprdma2.DeviceID{stranger, devA} {
+		c, err := tryDial(e, uint32(0x200+i), udpfs2client.Options{Key: keyA, Device: dev})
+		if err != nil {
+			t.Fatalf("shared key from %s: %v", dev, err)
+		}
+		if _, err := c.Open("game.iso", udpfs.Flag_ReadOnly); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+	}
+}

@@ -305,7 +305,7 @@ func (s *Server) onHello(h udprdma2.Hello, pkt []byte, addr *net.UDPAddr) {
 		why := ""
 		if !signed {
 			why = "not signed"
-		} else if key := s.cfg.Keys[dev]; key == nil {
+		} else if key := s.cfg.Keys.Lookup(dev); key == nil {
 			why = "unknown device " + dev.String()
 		} else if !udprdma2.VerifyHello(pkt, key) {
 			why = "wrong key for device " + dev.String()

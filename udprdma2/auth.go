@@ -21,7 +21,8 @@ import (
 //	                     truncated
 //
 // The server looks the key up by device id, so a key only works from the
-// device it was issued to. Only HELLOs are signed: DATA and ACK are accepted
+// device it was issued to (unless the key file has a "*" line: see
+// ParseKeys). Only HELLOs are signed: DATA and ACK are accepted
 // from the address a verified HELLO bound the session to.
 //
 // This keeps strangers out. It is not protection against someone who can
@@ -105,11 +106,28 @@ func ParseKey(s string) ([]byte, error) {
 // KeySet maps each allowed device to its key.
 type KeySet map[DeviceID][]byte
 
+// AnyDevice is the KeySet entry of a "*" line: its key is accepted from any
+// device that has no line of its own. No real device has this id (a device
+// id ends in two zero bytes).
+var AnyDevice = DeviceID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+// Lookup returns the key a HELLO from device id must be signed with, or nil
+// when the device is not allowed.
+func (ks KeySet) Lookup(id DeviceID) []byte {
+	if key := ks[id]; key != nil {
+		return key
+	}
+	return ks[AnyDevice]
+}
+
 // ParseKeys reads a key file: one device per line, its MAC address then its
-// key (32 hex digits), separated by spaces. Empty lines and anything after
-// a '#' are ignored.
+// key (32 hex digits), separated by spaces. "*" in place of the MAC gives a
+// key that any device may use: simpler to set up, since the MAC a console
+// reports (its adapter's own) is not always the one the network shows for
+// it. Empty lines and anything after a '#' are ignored.
 //
 //	00:15:c1:12:34:56  000102030405060708090a0b0c0d0e0f  # living room
+//	*                  0f0e0d0c0b0a09080706050403020100  # anyone with this key
 func ParseKeys(r io.Reader) (KeySet, error) {
 	ks := KeySet{}
 	sc := bufio.NewScanner(r)
@@ -125,16 +143,19 @@ func ParseKeys(r io.Reader) (KeySet, error) {
 		if len(f) != 2 {
 			return nil, fmt.Errorf("line %d: want \"<mac> <key>\"", n)
 		}
-		id, err := DeviceIDFromMAC(f[0])
-		if err != nil {
-			return nil, fmt.Errorf("line %d: %w", n, err)
+		id := AnyDevice
+		if f[0] != "*" {
+			var err error
+			if id, err = DeviceIDFromMAC(f[0]); err != nil {
+				return nil, fmt.Errorf("line %d: %w", n, err)
+			}
 		}
 		key, err := ParseKey(f[1])
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", n, err)
 		}
 		if _, dup := ks[id]; dup {
-			return nil, fmt.Errorf("line %d: %s is listed twice", n, id)
+			return nil, fmt.Errorf("line %d: %s is listed twice", n, f[0])
 		}
 		ks[id] = key
 	}

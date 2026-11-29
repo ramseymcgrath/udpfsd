@@ -45,7 +45,7 @@ var (
 	deadPeer             = flag.String("dead-peer", "", "v2: time without ACK progress before a client counts as unreachable (its session is kept for resume)\nEnvironment variable: DEAD_PEER (default 60s)")
 	queuedReplies        = flag.Int("queued-replies", 0, "v2: replies handed to the transport per session (0 = server default, 8); each slot is held until its reply is fully ACKed, so at WAN RTTs this bounds pipelined READ throughput\nEnvironment variable: QUEUED_REPLIES")
 	maxBurst             = flag.Int("max-burst", 0, "v2: DATA packets sent back to back to one client (0 = server default, 8; negative = no cap). The PS2 adapter's receive FIFO holds about 12 packets\nEnvironment variable: MAX_BURST")
-	keysFile             = flag.String("keys", "", "v2: file listing the devices allowed to connect, one per line: the PS2 network adapter's MAC address, then its key (32 hex digits; make one with -genkey). When set, clients without a listed key are ignored. Use it whenever the port is reachable from the internet\nEnvironment variable: KEYS")
+	keysFile             = flag.String("keys", "", "v2: file listing the devices allowed to connect, one per line: the PS2 network adapter's MAC address, then its key (32 hex digits; make one with -genkey). A line with * in place of the MAC is a key any device may use. When set, clients without a listed key are ignored. Use it whenever the port is reachable from the internet\nEnvironment variable: KEYS")
 	genKey               = flag.Bool("genkey", false, "Print a new random key for a -keys file and exit")
 	nstatPort            = flag.Int("nstat-port", 18194, "v2: UDP port receiving the PS2's NSTAT lines (udptty broadcast), forwarded as ps2.client.<key> metrics, other IOP lines logged as \"ps2: <ip> ...\"; 0 disables\nEnvironment variable: NSTAT_PORT")
 )
@@ -194,7 +194,11 @@ func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
 			log.Fatalf("keys: %s: %v", *keysFile, err)
 		}
 		// An empty file still means "keys required": it lets nobody in.
-		log.Printf("keys required: %d device(s) allowed", len(keys))
+		if _, any := keys[udprdma2.AnyDevice]; any {
+			log.Printf("keys required: any device with the shared key, %d device(s) with their own", len(keys)-1)
+		} else {
+			log.Printf("keys required: %d device(s) allowed", len(keys))
+		}
 	}
 	nstatAddr := ""
 	if *nstatPort > 0 {

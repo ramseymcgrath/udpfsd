@@ -97,3 +97,26 @@ func TestParseKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestParseKeysAnyDevice(t *testing.T) {
+	ks, err := ParseKeys(strings.NewReader(`
+00:15:c1:12:34:56  000102030405060708090a0b0c0d0e0f
+*                  ffffffffffffffffffffffffffffffff  # anyone
+`))
+	if err != nil || len(ks) != 2 {
+		t.Fatalf("%v %v", ks, err)
+	}
+	// a device with its own line keeps its own key
+	if hex.EncodeToString(ks.Lookup(testDev)) != "000102030405060708090a0b0c0d0e0f" {
+		t.Fatalf("own key %x", ks.Lookup(testDev))
+	}
+	if hex.EncodeToString(ks.Lookup(DeviceID{1, 2, 3, 4, 5, 6})) != "ffffffffffffffffffffffffffffffff" {
+		t.Fatal("no shared key for an unlisted device")
+	}
+	if (KeySet{testDev: {1}}).Lookup(DeviceID{1, 2, 3, 4, 5, 6}) != nil {
+		t.Fatal("unlisted device got a key without a * line")
+	}
+	if _, err := ParseKeys(strings.NewReader("* 000102030405060708090a0b0c0d0e0f\n* 000102030405060708090a0b0c0d0e0f")); err == nil {
+		t.Fatal("accepted two * lines")
+	}
+}
