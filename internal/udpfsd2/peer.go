@@ -168,6 +168,13 @@ func (p *peer) hello(epoch uint8, maxPayload int) (ok, resumed bool) {
 	return true, p.ran.Load()
 }
 
+// sameEpoch reports whether epoch is the session's current one.
+func (p *peer) sameEpoch(epoch uint8) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return epoch == p.epoch
+}
+
 // quiesce stops the transport of a session whose client address another
 // session took: replies being sent fail with ErrReset (so nothing is
 // retransmitted) and later sends go nowhere until this session's client

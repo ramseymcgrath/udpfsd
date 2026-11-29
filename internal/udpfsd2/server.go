@@ -333,6 +333,15 @@ func (s *Server) onHello(h udprdma2.Hello, pkt []byte, addr *net.UDPAddr) {
 		s.rejectHello(addr, fmt.Sprintf("session %08x belongs to device %s, not %s", h.SessionID, pr.dev, dev))
 		return
 	}
+	if existed && s.cfg.Keys != nil && pr.addr.Load().String() != a.String() && pr.sameEpoch(h.Epoch) {
+		// A session only moves to a new address for a HELLO of a newer
+		// epoch, which a client's resume always is. One of the current
+		// epoch from elsewhere is a copy of a HELLO already seen (anyone
+		// who recorded it could send it), not our client.
+		s.mu.Unlock()
+		s.rejectHello(addr, fmt.Sprintf("session %08x: HELLO of the current epoch from a new address", h.SessionID))
+		return
+	}
 	if !existed {
 		if len(s.peers) >= s.cfg.MaxSessions {
 			evict = s.oldestLocked()

@@ -2,6 +2,7 @@ package udpfsd2
 
 import (
 	"bytes"
+	"net"
 	"testing"
 	"time"
 
@@ -131,5 +132,55 @@ func TestSignedRebindKeepsSession(t *testing.T) {
 	}
 	if st := e.srv.Stats(); st.Rebinds != 1 || st.Sessions != 1 || st.AuthRejected != 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Someone who recorded the client's HELLO sends the copy from their own
+// address while the session is live: the session must stay where it is.
+func TestReplayedHelloDoesNotMoveSession(t *testing.T) {
+	e := newEnv(t, Config{Keys: udprdma2.KeySet{devA: keyA}})
+	want := randBytes(11, 100_000)
+	e.file(t, "game.iso", want)
+
+	// The "client": one signed HELLO, sent by hand so we hold its bytes.
+	hello := udprdma2.MarshalHello(udprdma2.Hello{ServiceID: udprdma2.ServiceID, Version: udprdma2.Version,
+		SessionID: 0x600, MaxPayload: 1280, Epoch: 9, PadLen: 1280 - 8})
+	if err := udprdma2.SignHello(hello, keyA, devA); err != nil {
+		t.Fatal(err)
+	}
+	exchange := func() (answered bool) {
+		c, err := net.DialUDP("udp4", nil, e.srv.DataAddr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.Write(hello)
+		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, err = c.Read(make([]byte, 2000))
+		return err == nil
+	}
+	owner, err := net.DialUDP("udp4", nil, e.srv.DataAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	owner.Write(hello)
+	owner.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := owner.Read(make([]byte, 2000)); err != nil {
+		t.Fatalf("owner's HELLO not answered: %v", err)
+	}
+
+	if exchange() {
+		t.Fatal("the replayed HELLO was answered")
+	}
+	st := e.srv.Stats()
+	if st.Rebinds != 0 || st.Sessions != 1 || st.AuthRejected != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+	// The owner's own retransmission (same address) is still answered.
+	owner.Write(hello)
+	owner.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := owner.Read(make([]byte, 2000)); err != nil {
+		t.Fatalf("owner's retransmitted HELLO not answered: %v", err)
 	}
 }

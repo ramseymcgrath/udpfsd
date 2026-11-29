@@ -111,6 +111,11 @@ func main() {
 		}
 	}
 
+	if *keysFile != "" && !*protoV2 {
+		// v1 has no key check: starting it here would serve everyone
+		// while looking protected.
+		log.Fatalf("-keys needs the v2 protocol: add -v2 (or PROTO=2)")
+	}
 	if *protoV2 {
 		runV2(fsbackend, peerTimeoutDuration)
 		return
