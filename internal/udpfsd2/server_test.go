@@ -83,6 +83,9 @@ func newEnv(t *testing.T, cfg Config) *env {
 	}
 	e := &env{root: root, fs: &countingFS{Backend: be}}
 	cfg.FS = e.fs
+	if cfg.AuthFailLimit == 0 {
+		cfg.AuthFailLimit = -1 // tests that refuse HELLOs on purpose; see TestAuthLockout
+	}
 	cfg.DiscoveryAddr = "127.0.0.1:0"
 	cfg.DataAddr = "127.0.0.1:0"
 	srv, err := New(cfg)
@@ -490,6 +493,8 @@ func TestSessionIdleGC(t *testing.T) {
 	}
 	c.Close()
 	waitFor(t, "session GC", 3*time.Second, func() bool { return e.srv.Stats().Sessions == 0 })
+	// The session leaves the table before its handles are released
+	waitFor(t, "handles released", 3*time.Second, func() bool { return !e.fs.IsOpen(int32(h)) })
 	e.srv.handles.mu.Lock()
 	n := len(e.srv.handles.m)
 	e.srv.handles.mu.Unlock()

@@ -88,6 +88,11 @@ Environment variable names are the uppercase form of the flag name with hyphens 
 | `BIND` | `-bind` | Address and port for data connection, e.g. `0.0.0.0:62966` or `192.168.1.1:0` (default: `:0` = any port) |
 | `SECTOR_SIZE` | `-sector-size` | Sector size for block device in bytes (default: 512) |
 | `RO` | `-ro` | Serve in read-only mode |
+| `WRITABLE` | `-writable` | Folders (comma-separated, relative to `-fsroot`) that clients may write to, e.g. `VMC,nhddl`. Everything else is then read-only. Unset: the whole root is writable |
+| `MAX_DEVICES` | `-max-devices` | v2 with a shared (`*`) key: the key works for the first N consoles that connect with it, and is refused from any other afterwards (default: 0 = no limit) |
+| `DEVICES_FILE` | `-devices-file` | v2 with `-max-devices`: file the server keeps those consoles in, one MAC per line; delete a line to forget one |
+| `AUTH_FAIL_LIMIT` | `-auth-fail-limit` | v2 with `-keys`: refused connection attempts from one IP address within a minute before it is ignored (default: 10, negative = never). An address with a live session is never ignored |
+| `AUTH_LOCKOUT` | `-auth-lockout` | v2 with `-keys`: how long such an address is ignored (default: 10m) |
 | `VERBOSE` | `-verbose` | Enable verbose output |
 | `METRICS` | `-metrics` | Enable server statistics logging |
 | `METRICS_PERIOD` | `-metrics-period` | Metric logging period in Go time.Duration format (default: 1m) |

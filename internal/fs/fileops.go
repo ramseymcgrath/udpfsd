@@ -28,6 +28,11 @@ func (s *Backend) Open(path string, flag int, isDir bool) (handle int32, stat ud
 		log.Printf("fs: refusing to open %s for writing: file already opened or FS is read-only", fullPath)
 		return 0, udpfs.StatInfo{}, os.ErrPermission
 	}
+	// Creating or truncating changes the share too, whatever the access mode
+	if (wantWrite || flag&(os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0) && !isDir && !s.canModify(fullPath) {
+		log.Printf("fs: refusing to open %s for writing: not in a writable directory", fullPath)
+		return 0, udpfs.StatInfo{}, os.ErrPermission
+	}
 	if !wantWrite && openForWriting {
 		log.Printf("fs: refusing to open %s for reading: file already opened for writing", fullPath)
 		return 0, udpfs.StatInfo{}, os.ErrPermission
@@ -292,11 +297,8 @@ func (s *Backend) Getstat(path string) (stat udpfs.StatInfo, err error) {
 }
 
 func (s *Backend) Mkdir(path string) error {
-	if s.readOnly {
-		return os.ErrPermission
-	}
 	resolved, ok := s.resolvePath(path)
-	if !ok {
+	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
 	if err := os.Mkdir(resolved, 0755); err != nil && !errors.Is(err, os.ErrExist) {
@@ -306,22 +308,16 @@ func (s *Backend) Mkdir(path string) error {
 }
 
 func (s *Backend) Remove(path string) error {
-	if s.readOnly {
-		return os.ErrPermission
-	}
 	resolved, ok := s.resolvePath(path)
-	if !ok {
+	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
 	return os.Remove(resolved)
 }
 
 func (s *Backend) Rmdir(path string) error {
-	if s.readOnly {
-		return os.ErrPermission
-	}
 	resolved, ok := s.resolvePath(path)
-	if !ok {
+	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
 	return os.Remove(resolved)

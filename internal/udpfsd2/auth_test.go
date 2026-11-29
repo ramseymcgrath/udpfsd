@@ -3,6 +3,9 @@ package udpfsd2
 import (
 	"bytes"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,5 +214,99 @@ func TestAnyDeviceKey(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.Close()
+	}
+}
+
+// After AuthFailLimit refused HELLOs an address is ignored, right key or
+// not, until AuthLockout has passed.
+func TestAuthLockout(t *testing.T) {
+	e := newEnv(t, Config{Keys: udprdma2.KeySet{devA: keyA}, AuthFailLimit: 5, AuthLockout: 1500 * time.Millisecond})
+	if c, err := tryDial(e, 0x700, udpfs2client.Options{Key: keyB, Device: devA}); err == nil {
+		c.Close()
+		t.Fatal("wrong key connected")
+	}
+	st := e.srv.Stats()
+	if st.AuthLockouts != 1 || st.AuthLockedDrops == 0 {
+		t.Fatalf("lockouts %d, dropped %d after a burst of bad HELLOs", st.AuthLockouts, st.AuthLockedDrops)
+	}
+	if st.AuthRejected != 5 {
+		t.Fatalf("AuthRejected = %d: HELLOs past the limit must not be checked", st.AuthRejected)
+	}
+	opts := udpfs2client.Options{Key: keyA, Device: devA, LocalAddr: "127.0.0.1:0",
+		DialTimeout: 300 * time.Millisecond, HelloInterval: 50 * time.Millisecond}
+	if c, err := udpfs2client.Dial(e.srv.DataAddr().String(), 0x701, opts); err == nil {
+		c.Close()
+		t.Fatal("right key connected from a locked-out address")
+	}
+	time.Sleep(1300 * time.Millisecond)
+	c, err := tryDial(e, 0x702, udpfs2client.Options{Key: keyA, Device: devA})
+	if err != nil {
+		t.Fatalf("after the lockout ran out: %v", err)
+	}
+	c.Close()
+}
+
+// An address with a live session is never locked out: forged bad HELLOs
+// "from" a console must not keep it from resuming or opening a session.
+func TestAuthLockoutSparesLiveSession(t *testing.T) {
+	e := newEnv(t, Config{Keys: udprdma2.KeySet{devA: keyA}, AuthFailLimit: 5, AuthLockout: time.Minute})
+	live, err := tryDial(e, 0x710, udpfs2client.Options{Key: keyA, Device: devA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if c, err := tryDial(e, 0x711, udpfs2client.Options{}); err == nil { // unsigned burst
+		c.Close()
+		t.Fatal("unsigned connected")
+	}
+	if e.srv.Stats().AuthLockouts != 1 {
+		t.Fatal("address not locked out")
+	}
+	c, err := tryDial(e, 0x712, udpfs2client.Options{Key: keyA, Device: devA})
+	if err != nil {
+		t.Fatalf("second session from an address with a live one: %v", err)
+	}
+	c.Close()
+}
+
+// MaxDevices: the shared key works for the first devices that use it, and
+// for no other afterwards; the list survives a restart.
+func TestSharedKeyDeviceLimit(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "devices")
+	keys := udprdma2.KeySet{udprdma2.AnyDevice: keyA, devB: keyB}
+	devC := udprdma2.DeviceID{0x00, 0x15, 0xc1, 0, 0, 0xC}
+	e := newEnv(t, Config{Keys: keys, MaxDevices: 1, DevicesFile: file})
+	shared := func(e *env, sid uint32, dev udprdma2.DeviceID) error {
+		c, err := tryDial(e, sid, udpfs2client.Options{Key: keyA, Device: dev})
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	if err := shared(e, 0x800, devA); err != nil {
+		t.Fatalf("first device: %v", err)
+	}
+	if err := shared(e, 0x801, devC); err == nil {
+		t.Fatal("a second device used the shared key past the limit")
+	}
+	if err := shared(e, 0x802, devA); err != nil {
+		t.Fatalf("known device again: %v", err)
+	}
+	// A device with its own key line is not counted
+	if c, err := tryDial(e, 0x803, udpfs2client.Options{Key: keyB, Device: devB}); err != nil {
+		t.Fatalf("device with its own key: %v", err)
+	} else {
+		c.Close()
+	}
+	if b, _ := os.ReadFile(file); !strings.Contains(string(b), devA.String()) || strings.Contains(string(b), devC.String()) {
+		t.Fatalf("devices file:\n%s", b)
+	}
+	// After a restart the list is read back
+	e2 := newEnv(t, Config{Keys: keys, MaxDevices: 1, DevicesFile: file})
+	if err := shared(e2, 0x810, devC); err == nil {
+		t.Fatal("after restart: a new device was let in")
+	}
+	if err := shared(e2, 0x811, devA); err != nil {
+		t.Fatalf("after restart: known device: %v", err)
 	}
 }

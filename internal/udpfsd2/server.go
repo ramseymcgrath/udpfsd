@@ -55,6 +55,21 @@ type Config struct {
 	// the key of the device they name (udprdma2.SignHello); all others are
 	// ignored without an answer. nil accepts every HELLO (a trusted LAN).
 	Keys udprdma2.KeySet
+	// MaxDevices, with a shared ("*") key in Keys: the shared key works for
+	// the first MaxDevices devices that sign in with it and is refused from
+	// any other afterwards. Devices with a key line of their own do not
+	// count. 0 = no limit.
+	MaxDevices int
+	// DevicesFile keeps those devices across restarts; "" = memory only.
+	DevicesFile string
+	// AuthFailLimit, with Keys: after this many refused HELLOs from one IP
+	// address within a minute, every HELLO from it is ignored for
+	// AuthLockout, unless that address has a live session (so a forged
+	// source address cannot cut off a console that is playing). Default 10;
+	// negative disables.
+	AuthFailLimit int
+	// AuthLockout is how long such an address stays ignored; default 10 min.
+	AuthLockout time.Duration
 	// NSTATAddr, when set, binds a UDP listener forwarding the PS2's NSTAT
 	// lines (from IPs with a live session) as ps2.client.<key> gauges.
 	NSTATAddr string
@@ -86,12 +101,14 @@ type Stats struct {
 	MutatingOverlap uint64
 	Evicted         uint64 // sessions evicted by MaxSessions
 	AuthRejected    uint64 // HELLOs ignored: unsigned, unknown device or bad tag
+	AuthLockouts    uint64 // addresses locked out after AuthFailLimit refusals
+	AuthLockedDrops uint64 // HELLOs ignored unread from a locked-out address
 }
 
 type counters struct {
 	resets, rebinds, resumes, deadPeers, writeDups, writesApplied atomic.Uint64
 	reissuesDropped, mutatingOverlap, evicted                     atomic.Uint64
-	authRejected                                                  atomic.Uint64
+	authRejected, authLockouts, authLockedDrops                   atomic.Uint64
 	authLogged                                                    atomic.Int64 // UnixNano of the last rejection logged
 }
 
@@ -103,6 +120,10 @@ type Server struct {
 	mu     sync.Mutex
 	peers  map[uint32]*peer // by session_id
 	byAddr map[string]*peer // by current client address
+
+	devices   *deviceList // nil without MaxDevices
+	authMu    sync.Mutex
+	authFails map[string]*authFail // by client IP address
 
 	handles handleTable
 	nstat   *metrics.NSTATListener
@@ -143,6 +164,12 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 32
 	}
+	if cfg.AuthFailLimit == 0 {
+		cfg.AuthFailLimit = 10
+	}
+	if cfg.AuthLockout <= 0 {
+		cfg.AuthLockout = 10 * time.Minute
+	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.Nop()
 	}
@@ -153,13 +180,22 @@ func New(cfg Config) (*Server, error) {
 		cfg.StallAfter = time.Second
 	}
 	s := &Server{
-		cfg:     cfg,
-		peers:   map[uint32]*peer{},
-		byAddr:  map[string]*peer{},
-		handles: handleTable{m: map[int32]*handleEntry{}},
-		done:    make(chan struct{}),
+		cfg:       cfg,
+		peers:     map[uint32]*peer{},
+		byAddr:    map[string]*peer{},
+		authFails: map[string]*authFail{},
+		handles:   handleTable{m: map[int32]*handleEntry{}},
+		done:      make(chan struct{}),
 	}
 	var err error
+	if cfg.MaxDevices > 0 && cfg.Keys != nil {
+		if s.devices, err = loadDeviceList(cfg.DevicesFile, cfg.MaxDevices); err != nil {
+			return nil, fmt.Errorf("udpfsd2: device list: %w", err)
+		}
+		if n := len(s.devices.ids); n > 0 {
+			log.Printf("udpfsd2: shared key: %d of %d device(s) known", n, cfg.MaxDevices)
+		}
+	}
 	if s.disc, err = listen(cfg.DiscoveryAddr); err != nil {
 		return nil, err
 	}
@@ -206,14 +242,16 @@ func (s *Server) Stats() Stats {
 	n := len(s.peers)
 	s.mu.Unlock()
 	return Stats{
-		Sessions:      n,
-		Resets:        s.stats.resets.Load(),
-		Rebinds:       s.stats.rebinds.Load(),
-		AuthRejected:  s.stats.authRejected.Load(),
-		Resumes:       s.stats.resumes.Load(),
-		DeadPeers:     s.stats.deadPeers.Load(),
-		WriteDups:     s.stats.writeDups.Load(),
-		WritesApplied: s.stats.writesApplied.Load(),
+		Sessions:        n,
+		Resets:          s.stats.resets.Load(),
+		Rebinds:         s.stats.rebinds.Load(),
+		AuthRejected:    s.stats.authRejected.Load(),
+		AuthLockouts:    s.stats.authLockouts.Load(),
+		AuthLockedDrops: s.stats.authLockedDrops.Load(),
+		Resumes:         s.stats.resumes.Load(),
+		DeadPeers:       s.stats.deadPeers.Load(),
+		WriteDups:       s.stats.writeDups.Load(),
+		WritesApplied:   s.stats.writesApplied.Load(),
 
 		ReissuesDropped: s.stats.reissuesDropped.Load(),
 		MutatingOverlap: s.stats.mutatingOverlap.Load(),
@@ -300,6 +338,10 @@ func (s *Server) onHello(h udprdma2.Hello, pkt []byte, addr *net.UDPAddr) {
 	pktLen := len(pkt)
 	dev, signed := udprdma2.HelloDevice(pkt)
 	if s.cfg.Keys != nil {
+		if s.authLocked(addr) {
+			s.stats.authLockedDrops.Add(1)
+			return
+		}
 		// No answer of any kind: a stranger learns nothing, not even that
 		// a server is here.
 		why := ""
@@ -309,9 +351,12 @@ func (s *Server) onHello(h udprdma2.Hello, pkt []byte, addr *net.UDPAddr) {
 			why = "unknown device " + dev.String()
 		} else if !udprdma2.VerifyHello(pkt, key) {
 			why = "wrong key for device " + dev.String()
+		} else if _, own := s.cfg.Keys[dev]; !own && s.devices != nil && !s.devices.admit(dev, addr) {
+			why = fmt.Sprintf("new device %s, and the shared key's %d device(s) are taken", dev, s.cfg.MaxDevices)
 		}
 		if why != "" {
 			s.rejectHello(addr, why)
+			s.authFailed(addr)
 			return
 		}
 	}
@@ -422,6 +467,77 @@ func (s *Server) rejectHello(addr *net.UDPAddr, why string) {
 		return
 	}
 	log.Printf("udpfsd2: ignored HELLO from %s: %s (%d ignored so far)", addr, why, n)
+}
+
+// authFail counts refused HELLOs from one IP address.
+type authFail struct {
+	n      int
+	since  time.Time // start of the window n counts
+	locked time.Time // HELLOs are ignored until then (zero: not locked)
+}
+
+const (
+	authFailWindow = time.Minute
+	authFailMax    = 4096 // addresses tracked; past it, new ones are not
+)
+
+// authLocked reports whether HELLOs from addr are being ignored: it is
+// locked out and has no live session.
+func (s *Server) authLocked(addr *net.UDPAddr) bool {
+	if s.cfg.AuthFailLimit < 0 {
+		return false
+	}
+	s.authMu.Lock()
+	f := s.authFails[addr.IP.String()]
+	locked := f != nil && time.Now().Before(f.locked)
+	s.authMu.Unlock()
+	if !locked {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.peers {
+		if a := p.addr.Load(); a != nil && a.IP.Equal(addr.IP) {
+			return false
+		}
+	}
+	return true
+}
+
+// authFailed counts a refused HELLO from addr and locks the address out
+// when it reaches the limit.
+func (s *Server) authFailed(addr *net.UDPAddr) {
+	if s.cfg.AuthFailLimit < 0 {
+		return
+	}
+	ip, now := addr.IP.String(), time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	f := s.authFails[ip]
+	if f == nil {
+		if len(s.authFails) >= authFailMax {
+			for k, v := range s.authFails { // forget the ones that ran out
+				if now.Sub(v.since) > authFailWindow && now.After(v.locked) {
+					delete(s.authFails, k)
+				}
+			}
+			if len(s.authFails) >= authFailMax {
+				return
+			}
+		}
+		f = &authFail{since: now}
+		s.authFails[ip] = f
+	}
+	if now.Sub(f.since) > authFailWindow {
+		f.n, f.since = 0, now
+	}
+	f.n++
+	if f.n >= s.cfg.AuthFailLimit && !now.Before(f.locked) {
+		f.locked = now.Add(s.cfg.AuthLockout)
+		f.n = 0
+		s.stats.authLockouts.Add(1)
+		log.Printf("udpfsd2: %d refused HELLOs from %s within %v: ignoring it for %v", s.cfg.AuthFailLimit, ip, authFailWindow, s.cfg.AuthLockout)
+	}
 }
 
 // takeAddrLocked maps a to pr and returns the session that held a before

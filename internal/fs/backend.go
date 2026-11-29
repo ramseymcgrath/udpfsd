@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,9 @@ type Backend struct {
 	sync.Mutex
 	readOnly          bool
 	enableCompression bool
+	// writable, when not nil, lists the host directories under fsRoot that
+	// may be changed; everything else under fsRoot is read-only.
+	writable []string
 }
 
 type BackendOptFunc func(s *Backend)
@@ -64,6 +68,20 @@ func WithSectorSize(size int) func(s *Backend) {
 func WithReadOnly() func(s *Backend) {
 	return func(s *Backend) {
 		s.readOnly = true
+	}
+}
+
+// WithWritablePaths makes the file system read-only except for the listed
+// directories (relative to the FS root, e.g. "VMC", "nhddl") and what is
+// below them: files there may be created, written and removed. An empty
+// list changes nothing. The directories are resolved in NewBackend.
+func WithWritablePaths(dirs []string) func(s *Backend) {
+	return func(s *Backend) {
+		for _, d := range dirs {
+			if d = strings.TrimSpace(d); d != "" {
+				s.writable = append(s.writable, d)
+			}
+		}
 	}
 }
 
@@ -113,6 +131,12 @@ func NewBackend(opts ...BackendOptFunc) (*Backend, error) {
 			return nil, fmt.Errorf("%s is not a directory", s.fsRoot)
 		}
 		s.fsRoot = abs
+	}
+	if s.writable != nil && s.fsRoot == "" {
+		return nil, fmt.Errorf("writable paths need an FS root")
+	}
+	if err := s.resolveWritable(); err != nil {
+		return nil, err
 	}
 	if s.blockDevice != "" {
 		mode := os.O_RDONLY
