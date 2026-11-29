@@ -3,6 +3,8 @@ package udpfsd2
 import (
 	"bytes"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -157,4 +159,54 @@ func TestDisplacedSessionQuiesced(t *testing.T) {
 	conn.WriteToUDP(udprdma2.MarshalData(udprdma2.Data{Seq: 1, RequestID: 2, Epoch: 8,
 		Flags: udprdma2.FlagFIRST | udprdma2.FlagFIN, AppHdr: req}), e.srv.DataAddr())
 	waitFor(t, "A replies after resume", 2*time.Second, func() bool { return a.txBytes.Load() > before })
+}
+
+// A file replaced on disk while another session holds it open (a re-signed
+// MANIFEST.txt) must be opened anew: sharing the old handle served the old
+// contents next to the new MANIFEST.sha256.
+func TestOpenAfterReplaceGetsNewFile(t *testing.T) {
+	e := newEnv(t, Config{})
+	oldData, newData := []byte("old manifest\n"), []byte("new manifest!\n")
+	e.file(t, "m.txt", oldData)
+	addr := e.srv.DiscoveryAddr().String()
+	holder := dial(t, addr, 0x6001, udpfs2client.Options{})
+	if _, err := holder.Open("m.txt", oRDONLY); err != nil { // never closed
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(e.root, "m.txt.tmp")
+	if err := os.WriteFile(tmp, newData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(e.root, "m.txt")); err != nil {
+		t.Fatal(err)
+	}
+	reader := dial(t, addr, 0x6002, udpfs2client.Options{})
+	h, err := reader.Open("m.txt", oRDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := reader.Read(h, 0, len(newData))
+	if err != nil || !bytes.Equal(b, newData) {
+		t.Fatalf("read %q (%v), want the replaced file %q", b, err, newData)
+	}
+}
+
+// An unchanged file is still shared (the reboot/VMC case), not reopened.
+func TestOpenUnchangedFileStillShared(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.file(t, "vmc.bin", make([]byte, 4096))
+	addr := e.srv.DiscoveryAddr().String()
+	a := dial(t, addr, 0x6101, udpfs2client.Options{})
+	ha, err := a.Open("vmc.bin", oRDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := dial(t, addr, 0x6102, udpfs2client.Options{})
+	hb, err := b.Open("vmc.bin", oRDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ha != hb {
+		t.Fatalf("second open got handle %d, want the shared %d", hb, ha)
+	}
 }

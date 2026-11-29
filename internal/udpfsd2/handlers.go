@@ -269,6 +269,12 @@ func pathAt(b []byte, at int) (string, bool) {
 	return string(p), true
 }
 
+// handleCurrency is implemented by an FS that can tell whether an open
+// handle still refers to the file now at its path (fs.Backend does).
+type handleCurrency interface {
+	HandleIsCurrent(handle int32, path string) bool
+}
+
 func (s *Server) handleOpen(p *peer, full []byte) reply {
 	if len(full) < 8 {
 		return errReply(udpfs.MsgOpenReq, -udpfs.EINVAL)
@@ -283,9 +289,14 @@ func (s *Server) handleOpen(p *peer, full []byte) reply {
 		// than reopened: the EE loader's handles live on in the game's
 		// session, and a rebooted console must be able to reopen its VMC
 		// while the old session still holds it open for writing.
+		// Only while the path still names the file the handle holds: one
+		// replaced on disk since (re-signed manifest, re-synced file) is
+		// opened anew, or the new session reads the old contents.
+		cur, _ := s.cfg.FS.(handleCurrency)
 		t.mu.Lock()
 		for h, e := range t.m {
-			if _, mine := e.owners[p]; !e.isDir && e.path == path && e.flag == flag && !mine {
+			if _, mine := e.owners[p]; !e.isDir && e.path == path && e.flag == flag && !mine &&
+				(cur == nil || cur.HandleIsCurrent(h, path)) {
 				e.refs++
 				e.owners[p] = struct{}{}
 				t.mu.Unlock()

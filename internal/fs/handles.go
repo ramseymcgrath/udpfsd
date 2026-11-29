@@ -224,3 +224,33 @@ func (s *Backend) newFileHandle(f interfaces.FileObject, readOnly bool) handle {
 		readOnly: readOnly,
 	}
 }
+
+// HandleIsCurrent reports whether handle, opened on clientPath, still
+// refers to the file now at that path. A file replaced on disk (a new file
+// renamed over it) leaves an open handle on the old one, which must not be
+// handed to a new open. False when the path is gone or now names another
+// file; true when it cannot tell (e.g. a decompressing wrapper).
+func (s *Backend) HandleIsCurrent(handle int32, clientPath string) bool {
+	f := s.getFile(handle)
+	if f == nil {
+		return false
+	}
+	resolved, ok := s.resolvePath(clientPath)
+	if !ok {
+		return false
+	}
+	now, err := os.Stat(resolved)
+	if err != nil {
+		return false
+	}
+	f.Lock()
+	held, err := f.Stat()
+	f.Unlock()
+	if err != nil {
+		return true
+	}
+	if _, isFile := f.obj.(*os.File); !isFile {
+		return true
+	}
+	return os.SameFile(held, now)
+}
