@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -248,14 +249,14 @@ func runV2(fsbackend *fs.Backend, idleTTL time.Duration) {
 	}
 	defer server.Close()
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
+	signal.Notify(sig, append([]os.Signal{syscall.SIGINT, syscall.SIGTERM}, statsSignals...)...)
 	for s := range sig {
 		st := server.Stats()
 		// SIGUSR1 (or shutdown) logs the counters; tests and operators read them.
 		log.Printf("udpfsd2 stats: sessions=%d resets=%d rebinds=%d resumes=%d dead_peers=%d write_dups=%d writes_applied=%d reissues_dropped=%d mutating_overlap=%d evicted=%d",
 			st.Sessions, st.Resets, st.Rebinds, st.Resumes, st.DeadPeers, st.WriteDups, st.WritesApplied,
 			st.ReissuesDropped, st.MutatingOverlap, st.Evicted)
-		if s != syscall.SIGUSR1 {
+		if !slices.Contains(statsSignals, s) {
 			log.Printf("%s signal received, shutting down gracefully", s)
 			return
 		}
