@@ -79,6 +79,10 @@ func main() {
 		return
 	}
 
+	if *sectorSize <= 0 {
+		log.Fatalf("invalid sector size %d: must be positive", *sectorSize)
+	}
+
 	if *path == "" && *root == "" {
 		*root = defaultFsRoot
 	}

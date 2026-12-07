@@ -193,11 +193,14 @@ func (s *Backend) CompleteWrite(handle int32) (n int32, err error) {
 	data := append([]byte(nil), f.wr.dataBuffer...)
 
 	if f.wr.blockWrite {
-		expectedSize := int(f.wr.sectorCount) * sectorSize
-		if len(data) > expectedSize {
+		off, expectedSize, ok := udpfs.SectorSpan(f.wr.sectorNumber, int(f.wr.sectorCount), sectorSize)
+		if !ok {
+			return 0, udpfs.Errno(-udpfs.EINVAL)
+		}
+		if int64(len(data)) > expectedSize {
 			data = data[:expectedSize]
 		}
-		_, err := f.Seek(f.wr.sectorNumber*int64(sectorSize), 0)
+		_, err := f.Seek(off, 0)
 		if err != nil {
 			return 0, err
 		}
@@ -336,15 +339,16 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 		sectorSize = 512
 	}
 
-	if int(sectorCount)*sectorSize > len(readBuffer) {
+	off, size, ok := udpfs.SectorSpan(sectorNr, int(sectorCount), sectorSize)
+	if !ok || size > int64(len(readBuffer)) {
 		return nil, udpfs.Errno(-udpfs.EINVAL)
 	}
-	_, err := f.Seek(sectorNr*int64(sectorSize), io.SeekStart)
+	_, err := f.Seek(off, io.SeekStart)
 	if err != nil {
 		return nil, err
 	}
 
-	n, err := f.Read(readBuffer[:int(sectorCount)*sectorSize])
+	n, err := f.Read(readBuffer[:size])
 	if err != nil && err != io.EOF {
 		log.Printf("fs: failed to read %s: %v", f.Name(), err)
 		return nil, err

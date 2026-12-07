@@ -59,7 +59,7 @@ func WithBlockDevice(path string) func(s *Backend) {
 
 func WithSectorSize(size int) func(s *Backend) {
 	return func(s *Backend) {
-		if size != 0 {
+		if size > 0 {
 			s.sectorSize = size
 		}
 	}

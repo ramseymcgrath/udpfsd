@@ -3,6 +3,7 @@ package udpfs
 import (
 	"encoding/binary"
 	"log"
+	"math"
 	"net"
 	"os"
 	"time"
@@ -96,6 +97,20 @@ func PackResultReply(result int32) []byte {
 	b[0] = byte(MsgResultReply)
 	binary.LittleEndian.PutUint32(b[4:], uint32(result))
 	return b
+}
+
+// SectorSpan converts a BREAD/BWRITE sector range into a byte offset and
+// byte count. ok is false when sectorSize is not positive, sectorNr or count
+// is negative, or either product would overflow int64.
+func SectorSpan(sectorNr int64, count, sectorSize int) (off, n int64, ok bool) {
+	if sectorSize <= 0 || sectorNr < 0 || count < 0 {
+		return 0, 0, false
+	}
+	ss := int64(sectorSize)
+	if sectorNr > math.MaxInt64/ss || int64(count) > math.MaxInt64/ss {
+		return 0, 0, false
+	}
+	return sectorNr * ss, int64(count) * ss, true
 }
 
 // BreadWantSum is the BREAD_REQ reserved-byte (offset 1) flag asking for a
