@@ -173,10 +173,13 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		if !ok {
 			return errReply(t, -udpfs.EBADF)
 		}
-		count := int(le.Uint16(fixed[2:]))
+		count := le.Uint16(fixed[2:])
 		sector := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
-		off, n, ok := udpfs.SectorSpan(sector, count, fsys.SectorSize(h))
-		if !ok || n > MaxRead {
+		off, n, err := udpfs.BlockSpan(fsys, h, sector, count)
+		if err != nil {
+			return errReply(t, -udpfs.ErrnoOf(err))
+		}
+		if n > MaxRead {
 			return errReply(t, -udpfs.EINVAL)
 		}
 		r := s.readAt(h, off, int(n))
@@ -192,10 +195,13 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		if !ok {
 			return errReply(t, -udpfs.EBADF)
 		}
-		count := int(le.Uint16(hdr[2:]))
+		count := le.Uint16(hdr[2:])
 		sector := int64(le.Uint32(hdr[12:]))<<32 | int64(le.Uint32(hdr[8:]))
-		off, n, ok := udpfs.SectorSpan(sector, count, fsys.SectorSize(h))
-		if !ok || n != int64(len(data)) {
+		off, n, err := udpfs.BlockSpan(fsys, h, sector, count)
+		if err != nil {
+			return errReply(t, -udpfs.ErrnoOf(err))
+		}
+		if n != int64(len(data)) {
 			return errReply(t, -udpfs.EINVAL)
 		}
 		return s.writeAt(h, off, data)

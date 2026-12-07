@@ -37,8 +37,8 @@ type fileHandle struct {
 }
 type writeState struct {
 	dataBuffer     []byte
-	sectorNumber   int64
-	sectorCount    uint16
+	blockOffset    int64
+	blockSize      int64
 	totalChunks    uint16
 	receivedChunks uint16
 	blockWrite     bool

@@ -186,21 +186,13 @@ func (s *Backend) CompleteWrite(handle int32) (n int32, err error) {
 	f.Lock()
 	defer f.Unlock()
 
-	sectorSize := s.sectorSize
-	if handle != udpfs.BlockDeviceHandle {
-		sectorSize = 512
-	}
-	data := append([]byte(nil), f.wr.dataBuffer...)
+	data := f.wr.dataBuffer
 
 	if f.wr.blockWrite {
-		off, expectedSize, ok := udpfs.SectorSpan(f.wr.sectorNumber, int(f.wr.sectorCount), sectorSize)
-		if !ok {
+		if int64(len(data)) != f.wr.blockSize {
 			return 0, udpfs.Errno(-udpfs.EINVAL)
 		}
-		if int64(len(data)) > expectedSize {
-			data = data[:expectedSize]
-		}
-		_, err := f.Seek(off, 0)
+		_, err := f.Seek(f.wr.blockOffset, 0)
 		if err != nil {
 			return 0, err
 		}
@@ -334,16 +326,14 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 	f.Lock()
 	defer f.Unlock()
 
-	sectorSize := s.sectorSize
-	if handle != udpfs.BlockDeviceHandle {
-		sectorSize = 512
+	off, size, err := udpfs.BlockSpan(s, handle, sectorNr, sectorCount)
+	if err != nil {
+		return nil, err
 	}
-
-	off, size, ok := udpfs.SectorSpan(sectorNr, int(sectorCount), sectorSize)
-	if !ok || size > int64(len(readBuffer)) {
+	if size > int64(len(readBuffer)) {
 		return nil, udpfs.Errno(-udpfs.EINVAL)
 	}
-	_, err := f.Seek(off, io.SeekStart)
+	_, err = f.Seek(off, io.SeekStart)
 	if err != nil {
 		return nil, err
 	}
@@ -368,9 +358,13 @@ func (s *Backend) BwriteStart(handle int32, sectorNr int64, sectorCount uint16) 
 	if f.readOnly {
 		return os.ErrPermission
 	}
+	off, size, err := udpfs.BlockSpan(s, handle, sectorNr, sectorCount)
+	if err != nil {
+		return err
+	}
 	f.wr.blockWrite = true
-	f.wr.sectorNumber = sectorNr
-	f.wr.sectorCount = sectorCount
+	f.wr.blockOffset = off
+	f.wr.blockSize = size
 	f.wr.dataBuffer = []byte{}
 	f.wr.totalChunks = 0
 	f.wr.receivedChunks = 0
