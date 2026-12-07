@@ -175,8 +175,11 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		}
 		count := int(le.Uint16(fixed[2:]))
 		sector := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
-		ss := fsys.SectorSize(h)
-		r := s.readAt(h, sector*int64(ss), count*ss)
+		off, n, ok := udpfs.SectorSpan(sector, count, fsys.SectorSize(h))
+		if !ok || n > MaxRead {
+			return errReply(t, -udpfs.EINVAL)
+		}
+		r := s.readAt(h, off, int(n))
 		if fixed[1]&udpfs.BreadWantSum != 0 && len(r.data) > 0 {
 			r.hdr = udpfs.PackResultReplySum(int32(len(r.data)), r.data)
 		}
@@ -191,11 +194,11 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		}
 		count := int(le.Uint16(hdr[2:]))
 		sector := int64(le.Uint32(hdr[12:]))<<32 | int64(le.Uint32(hdr[8:]))
-		ss := fsys.SectorSize(h)
-		if count*ss != len(data) {
+		off, n, ok := udpfs.SectorSpan(sector, count, fsys.SectorSize(h))
+		if !ok || n != int64(len(data)) {
 			return errReply(t, -udpfs.EINVAL)
 		}
-		return s.writeAt(h, sector*int64(ss), data)
+		return s.writeAt(h, off, data)
 	case udpfs.MsgLseekReq:
 		if len(fixed) < 16 {
 			return errReply(t, -udpfs.EINVAL)
