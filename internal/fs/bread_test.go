@@ -110,25 +110,141 @@ func TestReadRejectsOversize(t *testing.T) {
 	}
 }
 
-func TestBlockWriteOffsetOverflow(t *testing.T) {
-	be := blockBackend(t)
-	h := int32(udpfs.BlockDeviceHandle)
-	if err := be.BwriteStart(h, 1<<62, 1); err != nil {
+func TestBlockDeviceRanges(t *testing.T) {
+	be := blockBackend(t, WithSectorSize(1024))
+	const h = udpfs.BlockDeviceHandle
+	buf := make([]byte, 5*1024)
+	original, err := os.ReadFile(be.blockDevice)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.WriteChunk(h, 0, 512, 1, bytes.Repeat([]byte{0xAA}, 512)); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		sector int64
+		count  uint16
+	}{
+		{"zero count", 0, 0},
+		{"negative sector", -1, 1},
+		{"offset overflow", 1 << 62, 1},
+		{"end overflow", math.MaxInt64 / 1024, 1},
+		{"crosses end", 3, 2},
+		{"starts at end", 4, 1},
+		{"count exceeds device", 0, 5},
+	} {
+		t.Run(tc.name+"/Bread", func(t *testing.T) {
+			_, err := be.Bread(h, tc.sector, tc.count, buf)
+			wantEINVAL(t, "Bread", err)
+		})
+		t.Run(tc.name+"/BwriteStart", func(t *testing.T) {
+			wantEINVAL(t, "BwriteStart", be.BwriteStart(h, tc.sector, tc.count))
+		})
 	}
-	_, err := be.CompleteWrite(h)
-	wantEINVAL(t, "BWRITE sectorNr 1<<62", err)
+	got, err := os.ReadFile(be.blockDevice)
+	if err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("image changed after invalid range: size %d, err %v", len(got), err)
+	}
+
+	got, err = be.Bread(h, 3, 1, buf)
+	if err != nil || !bytes.Equal(got, original[3*1024:]) {
+		t.Fatalf("reading last sector: size %d, err %v", len(got), err)
+	}
 
 	be.sectorSize = -512
-	if err := be.BwriteStart(h, 0, 1); err != nil {
+	wantEINVAL(t, "BwriteStart with negative sector size", be.BwriteStart(h, 0, 1))
+}
+
+func TestBlockWritePayloadLength(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"short", 511}, {"exact", 512}, {"oversize", 513},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := blockBackend(t)
+			want, err := os.ReadFile(be.blockDevice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const h = udpfs.BlockDeviceHandle
+			if err := be.BwriteStart(h, 7, 1); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte{0xaa}, tc.size)
+			for i, chunk := range [][]byte{data[:256], data[256:]} {
+				done, err := be.WriteChunk(h, uint16(i), uint16(len(chunk)), 2, chunk)
+				if err != nil || done != (i == 1) {
+					t.Fatalf("chunk %d: done %t, err %v", i, done, err)
+				}
+			}
+			n, err := be.CompleteWrite(h)
+			if tc.size == 512 {
+				if err != nil || n != 0 {
+					t.Fatalf("CompleteWrite: n %d, err %v", n, err)
+				}
+				copy(want[7*512:], data)
+			} else if !errors.Is(err, udpfs.Errno(-udpfs.EINVAL)) {
+				t.Errorf("CompleteWrite: got %v, want EINVAL", err)
+			}
+			got, err := os.ReadFile(be.blockDevice)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected image after CompleteWrite: size %d, err %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestRegularFileSectorIO(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file")
+	original := bytes.Repeat([]byte{0x33}, 515)
+	if err := os.WriteFile(path, original, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.WriteChunk(h, 0, 512, 1, bytes.Repeat([]byte{0xAA}, 512)); err != nil {
+	be := blockBackend(t, WithFSRoot(root), WithSectorSize(2048))
+	h, _, err := be.Open("file", os.O_RDWR, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = be.CompleteWrite(h)
-	wantEINVAL(t, "BWRITE negative sector size", err)
+	defer be.Close(h)
+	buf := make([]byte, 1024)
+	for _, tc := range []struct {
+		sector int64
+		count  uint16
+	}{
+		{0, 0}, {-1, 1}, {1 << 62, 1}, {math.MaxInt64 / 512, 1},
+	} {
+		t.Run("invalid sector "+strconv.FormatInt(tc.sector, 10), func(t *testing.T) {
+			_, err := be.Bread(h, tc.sector, tc.count, buf)
+			wantEINVAL(t, "Bread", err)
+			wantEINVAL(t, "BwriteStart", be.BwriteStart(h, tc.sector, tc.count))
+		})
+	}
+	for sector, want := range [][]byte{original, original[512:], nil} {
+		got, err := be.Bread(h, int64(sector), 2, buf)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Bread sector %d: size %d, err %v", sector, len(got), err)
+		}
+	}
+	if err := be.BwriteStart(h, 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{0xaa}, 512)
+	if done, err := be.WriteChunk(h, 0, 512, 1, data); err != nil || !done {
+		t.Fatalf("WriteChunk: done %t, err %v", done, err)
+	}
+	if _, err := be.CompleteWrite(h); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 5*512)
+	copy(want, original)
+	copy(want[4*512:], data)
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("file after BWRITE: size %d, err %v", len(got), err)
+	}
+	got, err = be.Bread(h, 5, 1, buf)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Bread at EOF: size %d, err %v", len(got), err)
+	}
 }

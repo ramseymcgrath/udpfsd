@@ -100,17 +100,37 @@ func PackResultReply(result int32) []byte {
 }
 
 // SectorSpan converts a BREAD/BWRITE sector range into a byte offset and
-// byte count. ok is false when sectorSize is not positive, sectorNr or count
-// is negative, or either product would overflow int64.
+// byte count. The sector size and count must be positive, and the byte
+// range (including its exclusive end) must fit in a nonnegative int64.
 func SectorSpan(sectorNr int64, count, sectorSize int) (off, n int64, ok bool) {
-	if sectorSize <= 0 || sectorNr < 0 || count < 0 {
+	if sectorSize <= 0 || sectorNr < 0 || count <= 0 {
 		return 0, 0, false
 	}
 	ss := int64(sectorSize)
-	if sectorNr > math.MaxInt64/ss || int64(count) > math.MaxInt64/ss {
+	if sectorNr > math.MaxInt64/ss-int64(count) {
 		return 0, 0, false
 	}
 	return sectorNr * ss, int64(count) * ss, true
+}
+
+// BlockSpan returns the checked byte range for BREAD or BWRITE. Handle 0
+// is bounded by its advertised geometry, in whole sectors.
+func BlockSpan(fsys PositionalFS, handle int32, sectorNr int64, count uint16) (off, n int64, err error) {
+	off, n, ok := SectorSpan(sectorNr, int(count), fsys.SectorSize(handle))
+	if !ok {
+		return 0, 0, Errno(-EINVAL)
+	}
+	if handle == BlockDeviceHandle {
+		st, err := fsys.Getstat("")
+		if err != nil {
+			return 0, 0, err
+		}
+		totalBytes := uint64(st.Hisize)<<32 | uint64(st.Size)
+		if uint64(off+n) > totalBytes {
+			return 0, 0, Errno(-EINVAL)
+		}
+	}
+	return off, n, nil
 }
 
 // BreadWantSum is the BREAD_REQ reserved-byte (offset 1) flag asking for a

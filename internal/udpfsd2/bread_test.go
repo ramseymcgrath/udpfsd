@@ -1,6 +1,7 @@
 package udpfsd2
 
 import (
+	"bytes"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 // can check that a rejected request never reached the backend.
 type sectorFS struct {
 	*fs.Backend
+	dev           string
 	ss            int
 	reads, writes atomic.Int64
 }
@@ -37,11 +39,11 @@ func newSectorServer(t *testing.T, ss int) (*Server, *sectorFS) {
 	if err := os.WriteFile(dev, make([]byte, 4096), 0644); err != nil {
 		t.Fatal(err)
 	}
-	be, err := fs.NewBackend(fs.WithBlockDevice(dev))
+	be, err := fs.NewBackend(fs.WithBlockDevice(dev), fs.WithSectorSize(ss))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sfs := &sectorFS{Backend: be, ss: ss}
+	sfs := &sectorFS{Backend: be, dev: dev, ss: ss}
 	srv, err := New(Config{FS: sfs, DiscoveryAddr: "127.0.0.1:0", DataAddr: "127.0.0.1:0", AuthFailLimit: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -133,5 +135,108 @@ func TestReadRejectsAboveMaxRead(t *testing.T) {
 	}
 	if n := sfs.reads.Load(); n != 0 {
 		t.Fatalf("READ reached the backend %d times", n)
+	}
+}
+
+func TestBlockDeviceRanges(t *testing.T) {
+	const ss = 1024
+	for _, tc := range []struct {
+		name   string
+		sector int64
+		count  uint16
+	}{
+		{"zero count", 0, 0},
+		{"negative sector", -1, 1},
+		{"offset overflow", 1 << 62, 1},
+		{"end overflow", math.MaxInt64 / ss, 1},
+		{"crosses end", 3, 2},
+		{"starts at end", 4, 1},
+		{"count exceeds device", 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, sfs := newSectorServer(t, ss)
+			read := srv.execute(nil, blockReq(udpfs.MsgBreadReq, tc.count, tc.sector), nil)
+			if got := replyCode(read); got != -udpfs.EINVAL || sfs.reads.Load() != 0 {
+				t.Errorf("BREAD: result %d, backend reads %d", got, sfs.reads.Load())
+			}
+			data := bytes.Repeat([]byte{0xaa}, int(tc.count)*ss)
+			write := srv.execute(nil, blockReq(udpfs.MsgBwriteReq, tc.count, tc.sector), data)
+			if got := replyCode(write); got != -udpfs.EINVAL || sfs.writes.Load() != 0 {
+				t.Errorf("BWRITE: result %d, backend writes %d", got, sfs.writes.Load())
+			}
+			image, err := os.ReadFile(sfs.dev)
+			if err != nil || !bytes.Equal(image, make([]byte, 4096)) {
+				t.Fatalf("image changed: size %d, err %v", len(image), err)
+			}
+		})
+	}
+}
+
+func TestBlockWritePayloadLength(t *testing.T) {
+	srv, sfs := newSectorServer(t, 512)
+	for _, size := range []int{511, 513} {
+		r := srv.execute(nil, blockReq(udpfs.MsgBwriteReq, 1, 7), bytes.Repeat([]byte{0xaa}, size))
+		if got := replyCode(r); got != -udpfs.EINVAL || sfs.writes.Load() != 0 {
+			t.Fatalf("size %d: result %d, backend writes %d", size, got, sfs.writes.Load())
+		}
+	}
+	data := bytes.Repeat([]byte{0xaa}, 512)
+	if got := replyCode(srv.execute(nil, blockReq(udpfs.MsgBwriteReq, 1, 7), data)); got != 512 {
+		t.Fatalf("BWRITE last sector: result %d", got)
+	}
+	r := srv.execute(nil, blockReq(udpfs.MsgBreadReq, 1, 7), nil)
+	if replyCode(r) != 512 || !bytes.Equal(r.data, data) {
+		t.Fatalf("BREAD last sector: result %d", replyCode(r))
+	}
+}
+
+func TestRegularFileSectorIO(t *testing.T) {
+	e := newEnv(t, Config{})
+	original := randBytes(1, 515)
+	e.file(t, "file", original)
+	open := make([]byte, 8)
+	open[0] = byte(udpfs.MsgOpenReq)
+	le.PutUint16(open[2:], udpfs.Flag_ReadWrite)
+	h := replyCode(e.srv.execute(nil, append(open, "file\x00"...), nil))
+	if h <= 0 {
+		t.Fatalf("OPEN: result %d", h)
+	}
+	request := func(op udpfs.MsgType, sector int64, count uint16, data []byte) reply {
+		req := blockReq(op, count, sector)
+		le.PutUint32(req[4:], uint32(h))
+		return e.srv.execute(nil, req, data)
+	}
+	for _, tc := range []struct {
+		sector int64
+		count  uint16
+	}{
+		{0, 0}, {-1, 1}, {1 << 62, 1}, {math.MaxInt64 / 512, 1},
+	} {
+		if got := replyCode(request(udpfs.MsgBreadReq, tc.sector, tc.count, nil)); got != -udpfs.EINVAL {
+			t.Errorf("BREAD sector %d count %d: result %d", tc.sector, tc.count, got)
+		}
+		if got := replyCode(request(udpfs.MsgBwriteReq, tc.sector, tc.count, make([]byte, int(tc.count)*512))); got != -udpfs.EINVAL {
+			t.Errorf("BWRITE sector %d count %d: result %d", tc.sector, tc.count, got)
+		}
+	}
+	for sector, want := range [][]byte{original, original[512:], nil} {
+		r := request(udpfs.MsgBreadReq, int64(sector), 2, nil)
+		if replyCode(r) != int32(len(want)) || !bytes.Equal(r.data, want) {
+			t.Fatalf("BREAD sector %d: result %d, size %d", sector, replyCode(r), len(r.data))
+		}
+	}
+	data := bytes.Repeat([]byte{0xaa}, 512)
+	if got := replyCode(request(udpfs.MsgBwriteReq, 4, 1, data)); got != 512 {
+		t.Fatalf("BWRITE: result %d", got)
+	}
+	want := make([]byte, 5*512)
+	copy(want, original)
+	copy(want[4*512:], data)
+	got, err := os.ReadFile(filepath.Join(e.root, "file"))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("file after BWRITE: size %d, err %v", len(got), err)
+	}
+	if r := request(udpfs.MsgBreadReq, 5, 1, nil); replyCode(r) != 0 || len(r.data) != 0 {
+		t.Fatalf("BREAD at EOF: result %d, size %d", replyCode(r), len(r.data))
 	}
 }
