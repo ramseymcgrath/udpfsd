@@ -210,9 +210,8 @@ func (s *Backend) CompleteWrite(handle int32) (n int32, err error) {
 	defer f.wr.reset()
 
 	if f.wr.blockWrite {
-		expectedSize := int(f.wr.sectorCount) * sectorSize
-		if len(data) > expectedSize {
-			data = data[:expectedSize]
+		if len(data) != int(f.wr.sectorCount)*sectorSize {
+			return 0, udpfs.Errno(-udpfs.EINVAL)
 		}
 		_, err := f.Seek(f.wr.sectorNumber*int64(sectorSize), 0)
 		if err != nil {
@@ -357,6 +356,9 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 	if sectorSize <= 0 || readSize > int64(len(readBuffer)) {
 		return nil, udpfs.Errno(-udpfs.EINVAL)
 	}
+	if err := s.CheckSectors(handle, sectorNr, int(sectorCount), false); err != nil {
+		return nil, err
+	}
 	_, err := f.Seek(sectorNr*int64(sectorSize), io.SeekStart)
 	if err != nil {
 		return nil, err
@@ -381,6 +383,9 @@ func (s *Backend) BwriteStart(handle int32, sectorNr int64, sectorCount uint16) 
 
 	if f.readOnly {
 		return os.ErrPermission
+	}
+	if err := s.CheckSectors(handle, sectorNr, int(sectorCount), true); err != nil {
+		return err
 	}
 	f.wr.reset()
 	f.wr.blockWrite = true

@@ -125,6 +125,8 @@ type PositionalFS interface {
 	WriteCur(handle int32, b []byte) (int, error)
 	// SectorSize is the BREAD/BWRITE sector size for handle.
 	SectorSize(handle int32) int
+	// CheckSectors validates a BREAD or BWRITE sector range for handle.
+	CheckSectors(handle int32, sector int64, count int, write bool) error
 }
 
 // ErrnoOf maps err to a positive PS2 errno (EIO when unknown, 0 for nil).

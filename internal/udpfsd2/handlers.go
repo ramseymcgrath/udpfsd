@@ -175,6 +175,9 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		}
 		count := int(le.Uint16(fixed[2:]))
 		sector := int64(le.Uint32(fixed[12:]))<<32 | int64(le.Uint32(fixed[8:]))
+		if err := fsys.CheckSectors(h, sector, count, false); err != nil {
+			return errReply(t, -udpfs.ErrnoOf(err))
+		}
 		ss := fsys.SectorSize(h)
 		r := s.readAt(h, sector*int64(ss), count*ss)
 		if fixed[1]&udpfs.BreadWantSum != 0 && len(r.data) > 0 {
@@ -194,6 +197,9 @@ func (s *Server) execute(p *peer, hdr, data []byte) reply {
 		ss := fsys.SectorSize(h)
 		if count*ss != len(data) {
 			return errReply(t, -udpfs.EINVAL)
+		}
+		if err := fsys.CheckSectors(h, sector, count, true); err != nil {
+			return errReply(t, -udpfs.ErrnoOf(err))
 		}
 		return s.writeAt(h, sector*int64(ss), data)
 	case udpfs.MsgLseekReq:

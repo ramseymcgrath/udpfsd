@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"os"
 
 	"github.com/pcm720/udpfsd/udpfs"
@@ -103,6 +104,37 @@ func syncObj(f *fileHandle) error {
 
 // SectorSize is the BREAD/BWRITE sector size for handle: the configured
 // size for the block device (handle 0), 512 for files.
+// CheckSectors validates a BREAD (write false) or BWRITE (write true) range.
+// The start can't be negative or overflow a byte offset, and a write has
+// to fit inside the image as it is: block writes never grow or wrap a file.
+func (s *Backend) CheckSectors(handle int32, sector int64, count int, write bool) error {
+	f := s.getFile(handle)
+	if f == nil {
+		return os.ErrInvalid
+	}
+	ss := int64(s.SectorSize(handle))
+	if sector < 0 || count < 0 || sector > math.MaxInt64/ss-int64(count) {
+		return udpfs.Errno(-udpfs.EINVAL)
+	}
+	if !write {
+		return nil
+	}
+	var total int64
+	if handle == udpfs.BlockDeviceHandle && s.bdHandle != nil {
+		total = s.bdHandle.totalSectorCount
+	} else {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		total = st.Size() / ss
+	}
+	if sector > total || int64(count) > total-sector {
+		return udpfs.Errno(-udpfs.EINVAL)
+	}
+	return nil
+}
+
 func (s *Backend) SectorSize(handle int32) int {
 	if handle == udpfs.BlockDeviceHandle {
 		return s.sectorSize
