@@ -133,6 +133,9 @@ func (c *CachedReader) getBlock(blockIdx int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(b) != c.blockSize {
+		return nil, fmt.Errorf("block %d: got %d bytes, want %d", blockIdx, len(b), c.blockSize)
+	}
 	c.cache.put(blockIdx, b)
 	return b, nil
 }

@@ -60,10 +60,17 @@ func (c *CSO) parseHeader() error {
 	c.size = int64(binary.LittleEndian.Uint64(b[8:16]))
 	c.blockSize = int(binary.LittleEndian.Uint32(b[16:20]))
 	c.align = b[21]
-	if c.blockSize == 0 {
-		return fmt.Errorf("invalid CSO: block_size is 0")
+	if c.blockSize <= 0 || c.size <= 0 {
+		return fmt.Errorf("invalid CSO: block size %d, size %d", c.blockSize, c.size)
+	}
+	fstat, err := c.f.Stat()
+	if err != nil {
+		return err
 	}
 	c.numBlocks = int((c.size + int64(c.blockSize) - 1) / int64(c.blockSize))
+	if err := common.CheckGeometry(c.blockSize, c.align, c.size, c.numBlocks+1, 24, fstat.Size()); err != nil {
+		return fmt.Errorf("invalid CSO: %w", err)
+	}
 
 	// Seek to the start of the block map and initialize offset map
 	_, err = c.f.Seek(24, io.SeekStart)
@@ -79,11 +86,7 @@ func (c *CSO) parseHeader() error {
 		c.offsets[i] = binary.LittleEndian.Uint32(offsetBytes[i*4 : (i+1)*4])
 	}
 
-	var modTime time.Time
-	if fstat, err := c.f.Stat(); err == nil {
-		modTime = fstat.ModTime()
-	}
-	c.stat = common.NewCompressedInfo(filepath.Base(c.f.Name()), int64(c.size), modTime)
+	c.stat = common.NewCompressedInfo(filepath.Base(c.f.Name()), c.size, fstat.ModTime())
 	return nil
 }
 
@@ -102,6 +105,9 @@ func (c *CSO) ReadBlock(blockIdx int) ([]byte, error) {
 	if !isPlain {
 		// If the block is compressed, get the read size by getting the next block offset
 		readSize = int((int64(c.offsets[blockIdx+1]&0x7FFFFFFF) << c.align) - readOffset)
+	}
+	if readSize <= 0 || readSize > common.MaxStoredBlock(c.blockSize, c.align) {
+		return nil, fmt.Errorf("block %d: invalid stored size %d", blockIdx, readSize)
 	}
 	// Read the block
 	_, err := c.f.Seek(readOffset, io.SeekStart)
@@ -128,27 +134,8 @@ func (c *CSO) ReadBlock(blockIdx int) ([]byte, error) {
 
 func decompressDeflate(compressed []byte, blockSize int) ([]byte, error) {
 	dec := flate.NewReader(bytes.NewReader(compressed))
-	out := make([]byte, 0, blockSize)
-	buf := make([]byte, 4096)
-	for {
-		n, err := dec.Read(buf)
-		if n > 0 {
-			out = append(out, buf[:n]...)
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			dec.Close()
-			return nil, err
-		}
-	}
-	dec.Close()
-	if len(out) < blockSize {
-		pad := make([]byte, blockSize-len(out))
-		out = append(out, pad...)
-	}
-	return out, nil
+	defer dec.Close()
+	return readBlock(dec, blockSize)
 }
 
 func decompressZlib(compressed []byte, blockSize int) ([]byte, error) {
@@ -157,15 +144,24 @@ func decompressZlib(compressed []byte, blockSize int) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Close()
-	out, err := io.ReadAll(r)
-	if err != nil {
+	return readBlock(r, blockSize)
+}
+
+// readBlock reads one decompressed block, zero-padded to blockSize. A block
+// that inflates to more than blockSize is an error, so a crafted block can't
+// make the server inflate without limit.
+func readBlock(r io.Reader, blockSize int) ([]byte, error) {
+	out := make([]byte, blockSize+1)
+	n, err := io.ReadFull(r, out)
+	switch {
+	case err == nil:
+		return nil, fmt.Errorf("block inflates to more than %d bytes", blockSize)
+	case err == io.EOF || err == io.ErrUnexpectedEOF:
+		clear(out[n:])
+		return out[:blockSize], nil
+	default:
 		return nil, err
 	}
-	if len(out) < blockSize {
-		pad := make([]byte, blockSize-len(out))
-		out = append(out, pad...)
-	}
-	return out, nil
 }
 
 func (c *CSO) Stat() os.FileInfo {
@@ -186,6 +182,7 @@ func GetStat(path string) *common.CompressedInfo {
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
 
 	b := make([]byte, 16)
 	if _, err := io.ReadFull(f, b); err != nil {

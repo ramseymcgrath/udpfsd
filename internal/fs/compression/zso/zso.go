@@ -20,6 +20,9 @@ var (
 	Extensions = []string{".zso", ".ziso"}
 )
 
+// minLZ4Retries is the retry budget for formats without an alignment field.
+const minLZ4Retries = 64
+
 // ZSO implements BlockReader for ZSO/ZISO (LZ4 block-based) format.
 type ZSO struct {
 	f         *os.File
@@ -28,6 +31,7 @@ type ZSO struct {
 	blockSize int
 	numBlocks int
 	size      int64
+	fileSize  int64
 	align     uint8
 	ziso      bool
 }
@@ -69,13 +73,21 @@ func (z *ZSO) parseHeader() error {
 	if z.ziso {
 		z.align = b[21]
 	}
-	if z.blockSize == 0 {
-		return fmt.Errorf("invalid ZSO: block_size is 0")
+	if z.blockSize <= 0 || z.size <= 0 {
+		return fmt.Errorf("invalid ZSO: block size %d, size %d", z.blockSize, z.size)
 	}
+	fstat, err := z.f.Stat()
+	if err != nil {
+		return err
+	}
+	z.fileSize = fstat.Size()
 	z.numBlocks = int((z.size + int64(z.blockSize) - 1) / int64(z.blockSize))
 	numOffsetEntries := z.numBlocks + 1
 	if !z.ziso {
 		numOffsetEntries = z.numBlocks
+	}
+	if err := common.CheckGeometry(z.blockSize, z.align, z.size, numOffsetEntries, int64(headerSize), z.fileSize); err != nil {
+		return fmt.Errorf("invalid ZSO: %w", err)
 	}
 	_, err = z.f.Seek(int64(headerSize), io.SeekStart)
 	if err != nil {
@@ -90,11 +102,7 @@ func (z *ZSO) parseHeader() error {
 		z.offsets[i] = binary.LittleEndian.Uint32(offsetBytes[i*4 : (i+1)*4])
 	}
 
-	var modTime time.Time
-	if fstat, err := z.f.Stat(); err == nil {
-		modTime = fstat.ModTime()
-	}
-	z.stat = common.NewCompressedInfo(filepath.Base(z.f.Name()), int64(z.size), modTime)
+	z.stat = common.NewCompressedInfo(filepath.Base(z.f.Name()), z.size, fstat.ModTime())
 	return nil
 }
 
@@ -122,13 +130,14 @@ func (z *ZSO) ReadBlock(blockIdx int) ([]byte, error) {
 		if blockIdx+1 < z.numBlocks {
 			compressedSize = int(z.offsets[blockIdx+1] - rawOffset)
 		} else {
-			info, err := z.f.Stat()
-			if err != nil {
-				return nil, err
-			}
-			compressedSize = int(info.Size() - int64(rawOffset))
+			// The last block runs to the end of the file, which may hold
+			// padding: cap it like any other block.
+			compressedSize = int(min(z.fileSize-int64(rawOffset), int64(common.MaxStoredBlock(z.blockSize, z.align))))
 		}
 		offset = int64(rawOffset)
+	}
+	if compressedSize <= 0 || compressedSize > common.MaxStoredBlock(z.blockSize, z.align) {
+		return nil, fmt.Errorf("block %d: invalid stored size %d", blockIdx, compressedSize)
 	}
 	uncompressed := (rawOffset & 0x80000000) != 0
 
@@ -145,12 +154,15 @@ func (z *ZSO) ReadBlock(blockIdx int) ([]byte, error) {
 		copy(out, compressed)
 		return out, nil
 	}
-	// LZ4 with OPL-style retry (trim trailing byte for alignment padding)
-	for len(compressed) > 0 {
-		out := make([]byte, z.blockSize)
+	// LZ4 with OPL-style retry: trim trailing bytes that may be alignment
+	// padding. Padding is shorter than the alignment unit, so only that many
+	// retries are needed.
+	out := make([]byte, z.blockSize)
+	for tries := max(1<<z.align, minLZ4Retries); tries > 0 && len(compressed) > 0; tries-- {
 		n, err := lz4.UncompressBlock(compressed, out)
 		if err == nil {
-			return out[:n], nil
+			clear(out[n:])
+			return out, nil
 		}
 		compressed = compressed[:len(compressed)-1]
 	}
@@ -171,6 +183,7 @@ func GetStat(path string) *common.CompressedInfo {
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
 
 	b := make([]byte, 16)
 	if _, err := io.ReadFull(f, b); err != nil {
