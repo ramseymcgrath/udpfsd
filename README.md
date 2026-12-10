@@ -88,6 +88,8 @@ Environment variable names are the uppercase form of the flag name with hyphens 
 | `BIND` | `-bind` | Address and port for data connection, e.g. `0.0.0.0:62966` or `192.168.1.1:0` (default: `:0` = any port) |
 | `SECTOR_SIZE` | `-sector-size` | Sector size for block device in bytes (default: 512) |
 | `RO` | `-ro` | Serve in read-only mode |
+| `FOLLOW_SYMLINKS` | `-follow-symlinks` | Let symlinks under `-fsroot` point anywhere on the host. By default a path that leaves `-fsroot` through a symlink is refused (links that stay inside still work) |
+| `V1_ALLOW_PUBLIC` | `-v1-allow-public` | v1 only: also answer public ip addresses. By default v1 answers private, loopback, link-local and `100.64.0.0/10` addresses only, since it has no handshake and a spoofed request can make it send data to someone else. Use `-v2` for internet access |
 | `WRITABLE` | `-writable` | Folders (comma-separated, relative to `-fsroot`) that clients may write to, e.g. `VMC,nhddl`. Everything else is then read-only. Unset: the whole root is writable |
 | `MAX_DEVICES` | `-max-devices` | v2 with a shared (`*`) key: the key works for the first N consoles that connect with it, and is refused from any other afterwards (default: 0 = no limit) |
 | `DEVICES_FILE` | `-devices-file` | v2 with `-max-devices`: file the server keeps those consoles in, one MAC per line; delete a line to forget one |
