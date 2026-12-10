@@ -61,6 +61,7 @@ func (s *Server) handleData(data []byte, addr *net.UDPAddr) {
 			udpfs.NewConnection(
 				udprdma.NewSession(*addr, writeTo, newUDPBatchWriter(conn)),
 				s.fs,
+				s.owners,
 				s.verbose,
 				s.logMetrics,
 			),

@@ -28,7 +28,8 @@ type Server struct {
 	dataConn *net.UDPConn
 
 	// Known peers
-	cMap map[netip.AddrPort]*peer
+	cMap   map[netip.AddrPort]*peer
+	owners *udpfs.HandleOwners // v1 handle ownership, shared by all peers
 
 	bindIP string
 	wg     sync.WaitGroup
@@ -106,6 +107,7 @@ func New(opts ...ServerOptFunc) (*Server, error) {
 	s := &Server{
 		port:                 udprdma.UDPFSPort,
 		cMap:                 make(map[netip.AddrPort]*peer),
+		owners:               udpfs.NewHandleOwners(),
 		logMetrics:           false,
 		metricsLoggingPeriod: metricsLoggingPeriod,
 		peerTimeout:          defaultPeerTimeout,

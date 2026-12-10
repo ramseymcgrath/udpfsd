@@ -4,6 +4,7 @@ package udpfs
 
 import (
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -14,8 +15,10 @@ import (
 // Connection wraps a UDPRDMA session and an FS, and provides UDPFS reply encoding, sending, and request dispatch.
 // Create with NewConnection; then call HandlePayload for each received UDPFS data payload.
 type Connection struct {
-	fs   FS
-	sess *udprdma.Session
+	fs     FS
+	sess   *udprdma.Session
+	owners *HandleOwners
+	ip     netip.Addr // client IP, for handle ownership
 	*metricCollector
 
 	usedHandles       map[int32]cachedHandle
@@ -34,10 +37,16 @@ type cachedHandle struct {
 }
 
 // NewConnection returns a Connection that sends via the given session and dispatches requests to fs.
-func NewConnection(sess *udprdma.Session, fs FS, verbose bool, collectMetrics bool) *Connection {
+// owners is shared by all connections of a server; nil gives the connection its own table.
+func NewConnection(sess *udprdma.Session, fs FS, owners *HandleOwners, verbose bool, collectMetrics bool) *Connection {
+	if owners == nil {
+		owners = NewHandleOwners()
+	}
 	c := &Connection{
 		sess:              sess,
 		fs:                fs,
+		owners:            owners,
+		ip:                clientIP(sess.PeerAddr()),
 		verbose:           verbose,
 		usedHandles:       make(map[int32]cachedHandle, 32),
 		activeWriteHandle: -1,
@@ -153,6 +162,10 @@ func (c *Connection) ResetPeer() {
 	defer c.Unlock()
 
 	for fsHandle, h := range c.usedHandles {
+		if !c.owners.owns(fsHandle, c.ip) {
+			delete(c.usedHandles, fsHandle)
+			continue
+		}
 		c.fs.Lseek(fsHandle, 0, os.SEEK_SET)
 		h.reset = true
 		c.usedHandles[fsHandle] = h
@@ -165,7 +178,11 @@ func (c *Connection) Close() {
 	defer c.Unlock()
 
 	for fsHandle := range c.usedHandles {
-		c.fs.Close(fsHandle)
+		// Only close handles this client still owns: a slot the backend
+		// evicted may belong to someone else by now.
+		if c.owners.release(fsHandle, c.ip) {
+			c.fs.Close(fsHandle)
+		}
 		delete(c.usedHandles, fsHandle)
 	}
 	c.sess.Close()

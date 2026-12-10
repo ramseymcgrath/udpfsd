@@ -61,6 +61,9 @@ type transfer struct {
 
 // NewSession creates a session that sends via writeTo.
 // If writeBatch is nil, writeTo is used to send batches in a loop
+// PeerAddr returns the address the session talks to.
+func (s *Session) PeerAddr() *net.UDPAddr { return s.peerAddr }
+
 func NewSession(peerAddr net.UDPAddr, writeTo func(addr *net.UDPAddr, data []byte), writeBatch func(addr *net.UDPAddr, packets [][]byte)) *Session {
 	s := &Session{
 		writeTo:      writeTo,
