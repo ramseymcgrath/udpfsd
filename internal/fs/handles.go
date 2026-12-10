@@ -35,6 +35,11 @@ type fileHandle struct {
 
 	readOnly bool
 }
+
+// MaxWriteTransaction caps the bytes buffered for one v1 WRITE_REQ or
+// BWRITE_REQ. PS2 clients send at most 64 KiB per request.
+const MaxWriteTransaction = 4 << 20
+
 type writeState struct {
 	dataBuffer     []byte
 	sectorNumber   int64
@@ -43,6 +48,9 @@ type writeState struct {
 	receivedChunks uint16
 	blockWrite     bool
 }
+
+// reset drops any buffered write.
+func (w *writeState) reset() { *w = writeState{} }
 
 func (f *fileHandle) Close() error {
 	if f.closeFn != nil {

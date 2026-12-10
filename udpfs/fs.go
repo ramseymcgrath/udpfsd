@@ -56,6 +56,7 @@ const (
 	ENODEV = 19
 	EINVAL = 22
 	EMFILE = 24
+	EFBIG  = 27
 )
 
 // errToErrno maps common errors to PS2 errno (positive); returns 5 for unknown.

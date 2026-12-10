@@ -153,10 +153,7 @@ func (s *Backend) WriteStart(handle int32) error {
 	if f.readOnly {
 		return os.ErrPermission
 	}
-	f.wr.blockWrite = false
-	f.wr.dataBuffer = []byte{}
-	f.wr.totalChunks = 0
-	f.wr.receivedChunks = 0
+	f.wr.reset()
 	return nil
 }
 
@@ -171,8 +168,19 @@ func (s *Backend) WriteChunk(handle int32, chunkNr, chunkSize, totalChunks uint1
 	if chunkNr != f.wr.receivedChunks {
 		return false, nil
 	}
+	// The first chunk fixes the chunk count, and the transaction can't grow
+	// past MaxWriteTransaction.
+	if chunkNr == 0 {
+		f.wr.totalChunks = totalChunks
+	} else if totalChunks != f.wr.totalChunks {
+		f.wr.reset()
+		return false, udpfs.Errno(-udpfs.EINVAL)
+	}
+	if len(f.wr.dataBuffer)+len(chunk) > MaxWriteTransaction {
+		f.wr.reset()
+		return false, udpfs.Errno(-udpfs.EFBIG)
+	}
 	f.wr.dataBuffer = append(f.wr.dataBuffer, chunk...)
-	f.wr.totalChunks = totalChunks
 	f.wr.receivedChunks++
 	return f.wr.receivedChunks >= f.wr.totalChunks, nil
 }
@@ -190,7 +198,8 @@ func (s *Backend) CompleteWrite(handle int32) (n int32, err error) {
 	if handle != udpfs.BlockDeviceHandle {
 		sectorSize = 512
 	}
-	data := append([]byte(nil), f.wr.dataBuffer...)
+	data := f.wr.dataBuffer
+	defer f.wr.reset()
 
 	if f.wr.blockWrite {
 		expectedSize := int(f.wr.sectorCount) * sectorSize
@@ -364,11 +373,9 @@ func (s *Backend) BwriteStart(handle int32, sectorNr int64, sectorCount uint16) 
 	if f.readOnly {
 		return os.ErrPermission
 	}
+	f.wr.reset()
 	f.wr.blockWrite = true
 	f.wr.sectorNumber = sectorNr
 	f.wr.sectorCount = sectorCount
-	f.wr.dataBuffer = []byte{}
-	f.wr.totalChunks = 0
-	f.wr.receivedChunks = 0
 	return nil
 }
