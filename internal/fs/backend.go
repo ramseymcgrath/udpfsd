@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pcm720/udpfsd/udpfs"
@@ -23,7 +24,9 @@ type Backend struct {
 	lastUsed [maxHandles]time.Time // Last used timestamp for every handle
 	handles  [maxHandles]handle    // Handle
 	nextSlot int                   // round-robin allocation cursor
-	bdHandle *blockDeviceHandle
+
+	writeBuffered atomic.Int64 // bytes held by unfinished v1 writes
+	bdHandle      *blockDeviceHandle
 
 	// Device data
 	fsRoot               string
@@ -63,6 +66,11 @@ func WithSectorSize(size int) func(s *Backend) {
 			s.sectorSize = size
 		}
 	}
+}
+
+// validSectorSize accepts powers of two from 512 to 4096 bytes.
+func validSectorSize(size int) bool {
+	return size >= 512 && size <= 4096 && size&(size-1) == 0
 }
 
 func WithReadOnly() func(s *Backend) {
@@ -119,6 +127,9 @@ func NewBackend(opts ...BackendOptFunc) (*Backend, error) {
 	}
 	for _, o := range opts {
 		o(s)
+	}
+	if !validSectorSize(s.sectorSize) {
+		return nil, fmt.Errorf("invalid sector size %d: use 512, 1024, 2048 or 4096", s.sectorSize)
 	}
 
 	if s.fsRoot != "" {

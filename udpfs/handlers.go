@@ -156,6 +156,10 @@ func (c *Connection) handleWriteReq(addr *net.UDPAddr, payload []byte) int {
 		return 0
 	}
 	handle := int32(binary.LittleEndian.Uint32(payload[4:8]))
+	if size := binary.LittleEndian.Uint32(payload[8:12]); size > MaxWriteTransaction {
+		c.SendWriteDone(addr, -EFBIG)
+		return -EFBIG
+	}
 
 	if err := c.fs.WriteStart(handle); err != nil {
 		errCode := -errToErrno(err)

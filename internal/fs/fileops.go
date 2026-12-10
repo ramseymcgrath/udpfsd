@@ -176,11 +176,19 @@ func (s *Backend) WriteChunk(handle int32, chunkNr, chunkSize, totalChunks uint1
 		f.wr.reset()
 		return false, udpfs.Errno(-udpfs.EINVAL)
 	}
-	if len(f.wr.dataBuffer)+len(chunk) > MaxWriteTransaction {
+	if int(chunkSize) != len(chunk) {
+		f.wr.reset()
+		return false, udpfs.Errno(-udpfs.EINVAL)
+	}
+	if len(f.wr.dataBuffer)+len(chunk) > MaxWriteTransaction ||
+		(f.wr.budget != nil && f.wr.budget.Load()+int64(len(chunk)) > MaxBufferedWrites) {
 		f.wr.reset()
 		return false, udpfs.Errno(-udpfs.EFBIG)
 	}
 	f.wr.dataBuffer = append(f.wr.dataBuffer, chunk...)
+	if f.wr.budget != nil {
+		f.wr.budget.Add(int64(len(chunk)))
+	}
 	f.wr.receivedChunks++
 	return f.wr.receivedChunks >= f.wr.totalChunks, nil
 }
@@ -345,7 +353,8 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 		sectorSize = 512
 	}
 
-	if int(sectorCount)*sectorSize > len(readBuffer) {
+	readSize := int64(sectorCount) * int64(sectorSize)
+	if sectorSize <= 0 || readSize > int64(len(readBuffer)) {
 		return nil, udpfs.Errno(-udpfs.EINVAL)
 	}
 	_, err := f.Seek(sectorNr*int64(sectorSize), io.SeekStart)
@@ -353,7 +362,7 @@ func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBu
 		return nil, err
 	}
 
-	n, err := f.Read(readBuffer[:int(sectorCount)*sectorSize])
+	n, err := f.Read(readBuffer[:readSize])
 	if err != nil && err != io.EOF {
 		log.Printf("fs: failed to read %s: %v", f.Name(), err)
 		return nil, err

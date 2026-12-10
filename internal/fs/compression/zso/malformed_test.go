@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/pcm720/udpfsd/internal/fs/compression/common"
 	"github.com/pierrec/lz4/v4"
 )
 
@@ -34,7 +36,7 @@ func TestOpenRejectsOversizedHeader(t *testing.T) {
 	cases := map[string]string{
 		"huge size":  writeZISO(t, 1<<50, 2048, 0, nil, nil),
 		"huge block": writeZISO(t, 1<<31, 1<<31, 0, []uint32{32, 32}, nil),
-		"bad align":  writeZISO(t, 2048, 2048, 40, []uint32{32, 32}, nil),
+		"bad align":  writeZISO(t, 2048, 2048, 7, []uint32{32, 32}, nil),
 	}
 	for name, path := range cases {
 		if z, err := Open(path); err == nil {
@@ -70,24 +72,56 @@ func TestReadBlockGarbageFailsFast(t *testing.T) {
 	}
 }
 
-func TestReadBlockShortOutputIsPadded(t *testing.T) {
+func TestReadBlockShortOutput(t *testing.T) {
 	src := bytes.Repeat([]byte("udpfs"), 100) // 500 bytes, less than a block
 	dst := make([]byte, lz4.CompressBlockBound(len(src)))
 	n, err := lz4.CompressBlock(src, dst, nil)
 	if err != nil || n == 0 {
 		t.Fatalf("compress: %d %v", n, err)
 	}
-	z, err := Open(writeZISO(t, 2048, 2048, 0, []uint32{32, uint32(32 + n)}, dst[:n]))
+	offsets := []uint32{32, uint32(32 + n)}
+
+	// A 500-byte image: the only block is the last one and may be short.
+	z, err := Open(writeZISO(t, 500, 2048, 0, offsets, dst[:n]))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer z.Close()
 	out, err := z.ReadBlock(0)
+	z.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(out) != 2048 || !bytes.Equal(out[:len(src)], src) {
 		t.Fatalf("got %d bytes, want a full 2048-byte block starting with the data", len(out))
+	}
+
+	// In a 2048-byte image the same block is truncated.
+	z, err = Open(writeZISO(t, 2048, 2048, 0, offsets, dst[:n]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	if _, err := z.ReadBlock(0); err == nil {
+		t.Fatal("ReadBlock accepted a block that decodes short")
+	}
+}
+
+func TestReadBlockRetriesBounded(t *testing.T) {
+	// Largest block and alignment allowed, filled with data that isn't LZ4.
+	bs := common.MaxBlockSize
+	body := bytes.Repeat([]byte{0xF0}, common.MaxStoredBlock(bs, common.MaxAlign))
+	z, err := Open(writeZISO(t, uint64(bs), uint32(bs), common.MaxAlign,
+		[]uint32{1, uint32(1 + len(body)>>common.MaxAlign)}, append(make([]byte, 64-32), body...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	start := time.Now()
+	if _, err := z.ReadBlock(0); err == nil {
+		t.Fatal("ReadBlock decoded garbage")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("one bad block took %v", d)
 	}
 }
 

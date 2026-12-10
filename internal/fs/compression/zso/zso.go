@@ -20,8 +20,8 @@ var (
 	Extensions = []string{".zso", ".ziso"}
 )
 
-// minLZ4Retries is the retry budget for formats without an alignment field.
-const minLZ4Retries = 64
+// maxLZ4Retries bounds the padding-trim retries for one block.
+const maxLZ4Retries = 1 << common.MaxAlign
 
 // ZSO implements BlockReader for ZSO/ZISO (LZ4 block-based) format.
 type ZSO struct {
@@ -155,12 +155,13 @@ func (z *ZSO) ReadBlock(blockIdx int) ([]byte, error) {
 		return out, nil
 	}
 	// LZ4 with OPL-style retry: trim trailing bytes that may be alignment
-	// padding. Padding is shorter than the alignment unit, so only that many
-	// retries are needed.
+	// padding. Padding is shorter than the alignment unit (at most 1<<MaxAlign
+	// bytes), so that many retries are enough.
 	out := make([]byte, z.blockSize)
-	for tries := max(1<<z.align, minLZ4Retries); tries > 0 && len(compressed) > 0; tries-- {
+	want := common.ExpectedBlockLen(blockIdx, z.blockSize, z.size)
+	for tries := maxLZ4Retries; tries > 0 && len(compressed) > 0; tries-- {
 		n, err := lz4.UncompressBlock(compressed, out)
-		if err == nil {
+		if err == nil && n >= want {
 			clear(out[n:])
 			return out, nil
 		}

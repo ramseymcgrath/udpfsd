@@ -46,6 +46,10 @@ func (e Errno) Error() string {
 	return fmt.Sprintf("UDPFS errno %d", e)
 }
 
+// MaxWriteTransaction caps one v1 WRITE_REQ or BWRITE_REQ. PS2 clients send
+// at most 64 KiB per request.
+const MaxWriteTransaction = 4 << 20
+
 const (
 	EOK    = 0
 	ENOENT = 2

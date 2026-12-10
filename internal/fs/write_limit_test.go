@@ -68,3 +68,47 @@ func TestWriteChunksBounded(t *testing.T) {
 		t.Error("write buffer kept after rejecting the transaction")
 	}
 }
+
+func TestBufferedWritesBoundedAcrossHandles(t *testing.T) {
+	be, _ := writableBackend(t, "VMC")
+	chunk := make([]byte, 60000)
+	total := 0
+	var err error
+	for i := 0; i < int(maxHandles) && err == nil; i++ {
+		var h int32
+		h, _, err = be.Open(filepath.Join("VMC", string(rune('a'+i%26))+string(rune('a'+i/26))), os.O_RDWR|os.O_CREATE, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.WriteStart(h)
+		for n := uint16(0); n < 60; n++ { // ~3.6 MiB per handle, under the per-write cap
+			if _, err = be.WriteChunk(h, n, uint16(len(chunk)), 0xFFFF, chunk); err != nil {
+				break
+			}
+			total += len(chunk)
+		}
+	}
+	if err == nil {
+		t.Fatalf("buffered %d bytes across handles without hitting the limit", total)
+	}
+	if total > MaxBufferedWrites {
+		t.Fatalf("buffered %d bytes, limit %d", total, MaxBufferedWrites)
+	}
+}
+
+func TestWriteChunkSizeMismatch(t *testing.T) {
+	be, _ := writableBackend(t, "VMC")
+	h, _, _ := be.Open("VMC/a.bin", os.O_RDWR|os.O_CREATE, false)
+	be.WriteStart(h)
+	if _, err := be.WriteChunk(h, 0, 100, 1, []byte("short")); err != udpfs.Errno(-udpfs.EINVAL) {
+		t.Fatalf("got %v, want EINVAL", err)
+	}
+}
+
+func TestInvalidSectorSize(t *testing.T) {
+	for _, size := range []int{-512, 1, 513, 8192, int(^uint(0) >> 1)} {
+		if _, err := NewBackend(WithSectorSize(size)); err == nil {
+			t.Errorf("sector size %d accepted", size)
+		}
+	}
+}

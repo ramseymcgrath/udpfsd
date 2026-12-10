@@ -122,9 +122,10 @@ func (c *CSO) ReadBlock(blockIdx int) ([]byte, error) {
 		return buf, nil
 	}
 	// Try raw deflate first, then zlib
-	out, err := decompressDeflate(buf, c.blockSize)
+	want := common.ExpectedBlockLen(blockIdx, c.blockSize, c.size)
+	out, err := decompressDeflate(buf, c.blockSize, want)
 	if err != nil {
-		out, err = decompressZlib(buf, c.blockSize)
+		out, err = decompressZlib(buf, c.blockSize, want)
 		if err != nil {
 			return nil, err
 		}
@@ -132,30 +133,33 @@ func (c *CSO) ReadBlock(blockIdx int) ([]byte, error) {
 	return out, nil
 }
 
-func decompressDeflate(compressed []byte, blockSize int) ([]byte, error) {
+func decompressDeflate(compressed []byte, blockSize, want int) ([]byte, error) {
 	dec := flate.NewReader(bytes.NewReader(compressed))
 	defer dec.Close()
-	return readBlock(dec, blockSize)
+	return readBlock(dec, blockSize, want)
 }
 
-func decompressZlib(compressed []byte, blockSize int) ([]byte, error) {
+func decompressZlib(compressed []byte, blockSize, want int) ([]byte, error) {
 	r, err := zlib.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	return readBlock(r, blockSize)
+	return readBlock(r, blockSize, want)
 }
 
 // readBlock reads one decompressed block, zero-padded to blockSize. A block
-// that inflates to more than blockSize is an error, so a crafted block can't
-// make the server inflate without limit.
-func readBlock(r io.Reader, blockSize int) ([]byte, error) {
+// that inflates to more than blockSize, or to less than want, is an error, so
+// a crafted block can't make the server inflate without limit or serve a
+// truncated block.
+func readBlock(r io.Reader, blockSize, want int) ([]byte, error) {
 	out := make([]byte, blockSize+1)
 	n, err := io.ReadFull(r, out)
 	switch {
 	case err == nil:
 		return nil, fmt.Errorf("block inflates to more than %d bytes", blockSize)
+	case n < want:
+		return nil, fmt.Errorf("block inflates to %d bytes, want %d", n, want)
 	case err == io.EOF || err == io.ErrUnexpectedEOF:
 		clear(out[n:])
 		return out[:blockSize], nil

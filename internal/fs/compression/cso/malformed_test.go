@@ -35,7 +35,7 @@ func TestOpenRejectsOversizedHeader(t *testing.T) {
 		"huge size": writeCSO(t, 1<<50, 2048, 0, nil, nil),
 		// One block, but the block size is past the limit.
 		"huge block": writeCSO(t, 1<<31, 1<<31, 0, []uint32{32, 32}, nil),
-		"bad align":  writeCSO(t, 2048, 2048, 40, []uint32{32, 32}, nil),
+		"bad align":  writeCSO(t, 2048, 2048, 7, []uint32{32, 32}, nil),
 		"zero size":  writeCSO(t, 0, 2048, 0, []uint32{32}, nil),
 	}
 	for name, path := range cases {
@@ -96,5 +96,20 @@ func TestGetStatClosesFile(t *testing.T) {
 	}
 	if after := count(); after > before+5 {
 		t.Fatalf("open descriptors went from %d to %d", before, after)
+	}
+}
+
+func TestReadBlockRejectsTruncatedBlock(t *testing.T) {
+	var z bytes.Buffer
+	w, _ := flate.NewWriter(&z, flate.BestCompression)
+	w.Write(make([]byte, 100)) // 100 bytes in a full 2 KiB block
+	w.Close()
+	c, err := Open(writeCSO(t, 4096, 2048, 0, []uint32{36, uint32(36 + z.Len()), uint32(36 + z.Len())}, z.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ReadBlock(0); err == nil {
+		t.Fatal("ReadBlock accepted a block that inflates short")
 	}
 }

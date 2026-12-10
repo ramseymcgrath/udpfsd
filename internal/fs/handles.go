@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pcm720/udpfsd/internal/fs/interfaces"
@@ -37,8 +38,12 @@ type fileHandle struct {
 }
 
 // MaxWriteTransaction caps the bytes buffered for one v1 WRITE_REQ or
-// BWRITE_REQ. PS2 clients send at most 64 KiB per request.
-const MaxWriteTransaction = 4 << 20
+// BWRITE_REQ, and MaxBufferedWrites the bytes buffered by unfinished writes
+// on all handles together.
+const (
+	MaxWriteTransaction = udpfs.MaxWriteTransaction
+	MaxBufferedWrites   = 16 << 20
+)
 
 type writeState struct {
 	dataBuffer     []byte
@@ -47,12 +52,19 @@ type writeState struct {
 	totalChunks    uint16
 	receivedChunks uint16
 	blockWrite     bool
+	budget         *atomic.Int64 // Backend.writeBuffered
 }
 
-// reset drops any buffered write.
-func (w *writeState) reset() { *w = writeState{} }
+// reset drops any buffered write and returns its bytes to the budget.
+func (w *writeState) reset() {
+	if w.budget != nil {
+		w.budget.Add(-int64(len(w.dataBuffer)))
+	}
+	*w = writeState{budget: w.budget}
+}
 
 func (f *fileHandle) Close() error {
+	f.wr.reset()
 	if f.closeFn != nil {
 		return f.closeFn()
 	}
@@ -230,6 +242,7 @@ func (s *Backend) newFileHandle(f interfaces.FileObject, readOnly bool) handle {
 		Stat:     f.Stat,
 		closeFn:  f.Close,
 		readOnly: readOnly,
+		wr:       writeState{budget: &s.writeBuffered},
 	}
 }
 
