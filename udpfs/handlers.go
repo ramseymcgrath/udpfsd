@@ -87,7 +87,9 @@ func (c *Connection) handleOpen(addr *net.UDPAddr, payload []byte) int {
 	}
 
 	// Else, open the file
-	handle, stat, err := c.fs.Open(path, flag, isDir)
+	handle, stat, err := c.owners.open(clientIP(addr), func() (int32, StatInfo, error) {
+		return c.fs.Open(path, flag, isDir)
+	})
 	if err != nil {
 		errCode := -errToErrno(err)
 		c.SendOpenReply(addr, errCode, stat)
@@ -98,7 +100,6 @@ func (c *Connection) handleOpen(addr *net.UDPAddr, payload []byte) int {
 		return int(handle)
 	}
 
-	c.owners.set(handle, clientIP(addr))
 	c.addHandle(handle, path, flag, isDir)
 
 	c.SendOpenReply(addr, handle, stat)
@@ -112,16 +113,16 @@ func (c *Connection) handleClose(addr *net.UDPAddr, payload []byte) int {
 		return -EINVAL
 	}
 	handle := int32(binary.LittleEndian.Uint32(payload[4:8]))
-	if !c.owners.owns(handle, clientIP(addr)) {
-		c.SendCloseReply(addr, -EBADF)
-		return -EBADF
-	}
-
 	if handle == BlockDeviceHandle {
 		c.SendCloseReply(addr, handle)
 		return int(handle)
 	}
-	if err := c.fs.Close(handle); err != nil {
+	owned, err := c.owners.closeOwned(handle, clientIP(addr), c.fs.Close)
+	if !owned {
+		c.SendCloseReply(addr, -EBADF)
+		return -EBADF
+	}
+	if err != nil {
 		errCode := -errToErrno(err)
 		c.SendCloseReply(addr, errCode)
 		return int(errCode)

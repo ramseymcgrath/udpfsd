@@ -100,4 +100,36 @@ func TestHandlesScopedToClientIP(t *testing.T) {
 	if len(fs.closed) != 0 {
 		t.Fatalf("stale owner closed a reused handle: %v", fs.closed)
 	}
+	// The new owner can still use and close it.
+	b.handleClose(addrB, handleReq(h, 8))
+	if len(fs.closed) != 1 || fs.closed[0] != h {
+		t.Fatalf("owner's close: %v", fs.closed)
+	}
+}
+
+func TestOwnershipChangesAtomically(t *testing.T) {
+	owners := NewHandleOwners()
+	ipA, ipB := clientIP(&net.UDPAddr{IP: net.ParseIP("10.0.0.1")}), clientIP(&net.UDPAddr{IP: net.ParseIP("10.0.0.2")})
+	owners.open(ipA, func() (int32, StatInfo, error) { return 7, StatInfo{}, nil })
+
+	// While A's close runs, nobody can check or take the slot; once it
+	// returns, the slot is closed and unowned.
+	closed := make(chan struct{})
+	done := make(chan bool)
+	go func() {
+		owners.closeOwned(7, ipA, func(int32) error {
+			go func() { done <- owners.owns(7, ipA) }() // blocks until close returns
+			close(closed)
+			return nil
+		})
+	}()
+	<-closed
+	if <-done {
+		t.Fatal("handle still owned after close")
+	}
+	// B reopening the slot takes it over; A can no longer close it.
+	owners.open(ipB, func() (int32, StatInfo, error) { return 7, StatInfo{}, nil })
+	if owned, _ := owners.closeOwned(7, ipA, func(int32) error { t.Fatal("A closed B's handle"); return nil }); owned {
+		t.Fatal("stale owner still owns the slot")
+	}
 }
