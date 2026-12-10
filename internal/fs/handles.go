@@ -260,7 +260,7 @@ func (s *Backend) HandleIsCurrent(handle int32, clientPath string) bool {
 	if !ok {
 		return false
 	}
-	now, err := os.Stat(resolved)
+	now, err := s.root.Stat(s.rel(resolved))
 	if err != nil {
 		return false
 	}

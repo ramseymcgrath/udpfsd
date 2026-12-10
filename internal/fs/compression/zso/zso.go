@@ -42,6 +42,12 @@ func Open(path string) (*ZSO, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenFile(f)
+}
+
+// OpenFile parses the header of a ZSO or ZISO file that is already open. It takes
+// ownership of f: f is closed on error and by Close.
+func OpenFile(f *os.File) (*ZSO, error) {
 	z := &ZSO{f: f}
 	if err := z.parseHeader(); err != nil {
 		f.Close()
@@ -185,6 +191,13 @@ func GetStat(path string) *common.CompressedInfo {
 		return nil
 	}
 	defer f.Close()
+	return GetStatFile(f)
+}
+
+// GetStatFile reads the image size from the header of an open file. It
+// doesn't close f.
+func GetStatFile(f *os.File) *common.CompressedInfo {
+	path := f.Name()
 
 	b := make([]byte, 16)
 	if _, err := io.ReadFull(f, b); err != nil {

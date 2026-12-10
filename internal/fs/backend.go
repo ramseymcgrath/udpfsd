@@ -34,6 +34,10 @@ type Backend struct {
 	sectorSize           int
 	compressionCacheSize int
 
+	// root does every file operation below fsRoot (see rootfs.go).
+	root           rootFS
+	followSymlinks bool
+
 	sync.Mutex
 	readOnly          bool
 	enableCompression bool
@@ -49,6 +53,14 @@ func WithFSRoot(path string) func(s *Backend) {
 		if path != "" {
 			s.fsRoot = path
 		}
+	}
+}
+
+// WithFollowSymlinks lets symlinks below the FS root point anywhere on the
+// host. By default a path that leaves the root through a symlink is refused.
+func WithFollowSymlinks() func(s *Backend) {
+	return func(s *Backend) {
+		s.followSymlinks = true
 	}
 }
 
@@ -142,6 +154,15 @@ func NewBackend(opts ...BackendOptFunc) (*Backend, error) {
 			return nil, fmt.Errorf("%s is not a directory", s.fsRoot)
 		}
 		s.fsRoot = abs
+		if s.followSymlinks {
+			s.root = hostRoot(abs)
+		} else {
+			r, err := os.OpenRoot(abs)
+			if err != nil {
+				return nil, err
+			}
+			s.root = r
+		}
 	}
 	if s.writable != nil && s.fsRoot == "" {
 		return nil, fmt.Errorf("writable paths need an FS root")
@@ -173,5 +194,8 @@ func NewBackend(opts ...BackendOptFunc) (*Backend, error) {
 func (s *Backend) Shutdown() {
 	for fd := range s.handles {
 		s.freeHandle(int32(fd + 1))
+	}
+	if r, ok := s.root.(*os.Root); ok {
+		r.Close()
 	}
 }

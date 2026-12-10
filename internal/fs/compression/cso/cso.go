@@ -36,6 +36,12 @@ func Open(path string) (*CSO, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenFile(f)
+}
+
+// OpenFile parses the header of a CSO file that is already open. It takes
+// ownership of f: f is closed on error and by Close.
+func OpenFile(f *os.File) (*CSO, error) {
 	c := &CSO{f: f}
 	if err := c.parseHeader(); err != nil {
 		f.Close()
@@ -187,6 +193,13 @@ func GetStat(path string) *common.CompressedInfo {
 		return nil
 	}
 	defer f.Close()
+	return GetStatFile(f)
+}
+
+// GetStatFile reads the image size from the header of an open file. It
+// doesn't close f.
+func GetStatFile(f *os.File) *common.CompressedInfo {
+	path := f.Name()
 
 	b := make([]byte, 16)
 	if _, err := io.ReadFull(f, b); err != nil {

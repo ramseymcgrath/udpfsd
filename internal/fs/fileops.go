@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pcm720/udpfsd/internal/fs/compression"
+	"github.com/pcm720/udpfsd/internal/fs/interfaces"
 	"github.com/pcm720/udpfsd/udpfs"
 )
 
@@ -43,7 +44,7 @@ func (s *Backend) Open(path string, flag int, isDir bool) (handle int32, stat ud
 	//
 
 	if isDir {
-		entries, err := os.ReadDir(fullPath)
+		entries, err := s.readDir(fullPath)
 		if err != nil {
 			return 0, udpfs.StatInfo{}, err
 		}
@@ -51,7 +52,7 @@ func (s *Backend) Open(path string, flag int, isDir bool) (handle int32, stat ud
 		if handle < 0 {
 			return handle, udpfs.StatInfo{}, nil
 		}
-		st, _ := os.Stat(fullPath)
+		st, _ := s.root.Stat(s.rel(fullPath))
 		return handle, udpfs.StatInfoFromFile(st), nil
 	}
 
@@ -72,7 +73,10 @@ func (s *Backend) Open(path string, flag int, isDir bool) (handle int32, stat ud
 				if s.pathExists(compressedPath) {
 					// Handle compressed image
 					log.Printf("fs: decompressing %s\n", compressedPath)
-					wrapper := compression.Open(compressedPath, s.compressionCacheSize)
+					var wrapper interfaces.FileObject
+					if cf, err := s.root.OpenFile(s.rel(compressedPath), os.O_RDONLY, 0); err == nil {
+						wrapper = compression.OpenFile(cf, compressedPath, s.compressionCacheSize)
+					}
 					if wrapper != nil {
 						st, _ := wrapper.Stat()
 						handle := s.allocHandle(s.newFileHandle(wrapper, true))
@@ -97,10 +101,10 @@ func (s *Backend) Open(path string, flag int, isDir bool) (handle int32, stat ud
 	if (flag & os.O_CREATE) != 0 {
 		// Ensure directory structure exists
 		dir := filepath.Dir(fullPath)
-		os.MkdirAll(dir, 0755)
+		s.root.MkdirAll(s.rel(dir), 0755)
 	}
 
-	f, err := os.OpenFile(fullPath, flag, 0644)
+	f, err := s.root.OpenFile(s.rel(fullPath), flag, 0644)
 	if err != nil {
 		log.Printf("fs: failed to open file %s with flag 0x%x: %v\n", fullPath, flag, err)
 		return 0, udpfs.StatInfo{}, err
@@ -253,33 +257,33 @@ func (s *Backend) Dread(handle int32) (ok bool, name string, stat udpfs.StatInfo
 	d.Lock()
 	defer d.Unlock()
 
-	if d.index >= len(d.entries) {
-		return false, "", udpfs.StatInfo{}, nil
-	}
-	entry := d.entries[d.index]
-	d.index++
-	dirPath := d.dirPath
+	// Entries that can't be stat'ed (or images refused by the root, such as
+	// a symlink out of it) are skipped rather than ending the listing.
+	for d.index < len(d.entries) {
+		entry := d.entries[d.index]
+		d.index++
 
-	info, err := entry.Info()
-	if err != nil {
-		return false, "", udpfs.StatInfo{}, nil
-	}
-	name = entry.Name()
-
-	var st udpfs.StatInfo
-	// If compression is enabled and file has one of supported compressed ISO extensions, append .iso
-	if s.enableCompression && slices.Contains(compression.GetSupportedExtensions(), filepath.Ext(name)) {
-		name = name + ".iso"
-		entryPath := filepath.Join(dirPath, entry.Name())
-		cst := compression.GetStat(entryPath)
-		if cst == nil {
-			return false, "", udpfs.StatInfo{}, nil
+		info, err := entry.Info()
+		if err != nil {
+			continue
 		}
-		st = udpfs.StatInfoFromFile(cst)
-	} else {
-		st = udpfs.StatInfoFromFile(info)
+		name := entry.Name()
+		// If compression is enabled and file has one of supported compressed ISO extensions, append .iso
+		if s.enableCompression && slices.Contains(compression.GetSupportedExtensions(), filepath.Ext(name)) {
+			entryPath := filepath.Join(d.dirPath, name)
+			var cst os.FileInfo
+			if cf, err := s.root.OpenFile(s.rel(entryPath), os.O_RDONLY, 0); err == nil {
+				cst = compression.GetStatFile(cf, entryPath)
+				cf.Close()
+			}
+			if cst == nil {
+				continue
+			}
+			return true, name + ".iso", udpfs.StatInfoFromFile(cst), nil
+		}
+		return true, name, udpfs.StatInfoFromFile(info), nil
 	}
-	return true, name, st, nil
+	return false, "", udpfs.StatInfo{}, nil
 }
 
 func (s *Backend) Getstat(path string) (stat udpfs.StatInfo, err error) {
@@ -317,7 +321,7 @@ func (s *Backend) Mkdir(path string) error {
 	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
-	if err := os.Mkdir(resolved, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := s.root.Mkdir(s.rel(resolved), 0755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil
@@ -328,7 +332,7 @@ func (s *Backend) Remove(path string) error {
 	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
-	return os.Remove(resolved)
+	return s.root.Remove(s.rel(resolved))
 }
 
 func (s *Backend) Rmdir(path string) error {
@@ -336,7 +340,7 @@ func (s *Backend) Rmdir(path string) error {
 	if !ok || !s.canModify(resolved) {
 		return os.ErrPermission
 	}
-	return os.Remove(resolved)
+	return s.root.Remove(s.rel(resolved))
 }
 
 func (s *Backend) Bread(handle int32, sectorNr int64, sectorCount uint16, readBuffer []byte) ([]byte, error) {

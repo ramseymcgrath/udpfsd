@@ -37,6 +37,7 @@ var (
 	sectorSize           = flag.Int("sector-size", 512, "Sector size for block device\nEnvironment variable: SECTOR_SIZE")
 	readOnly             = flag.Bool("ro", false, "Serve in read-only mode\nEnvironment variable: RO")
 	verbose              = flag.Bool("verbose", false, "Verbose output\nEnvironment variable: VERBOSE")
+	followSymlinks       = flag.Bool("follow-symlinks", false, "Let symlinks under -fsroot point anywhere on the host. By default a path that leaves -fsroot through a symlink is refused\nEnvironment variable: FOLLOW_SYMLINKS")
 	v1AllowPublic        = flag.Bool("v1-allow-public", false, "v1 only: also serve clients with public IP addresses. v1 has no handshake, so a spoofed request can make the server send data to a third party; use -v2 for internet access instead\nEnvironment variable: V1_ALLOW_PUBLIC")
 	logMetrics           = flag.Bool("metrics", false, "Log metrics\nEnvironment variable: METRICS")
 	logMetricsPeriod     = flag.String("metrics-period", "", "Metric logging period in Go time.Duration format\nEnvironment variable: METRICS_PERIOD (default 1m = 1 minute)")
@@ -96,6 +97,9 @@ func main() {
 	}
 	if *readOnly {
 		fsopts = append(fsopts, fs.WithReadOnly())
+	}
+	if *followSymlinks {
+		fsopts = append(fsopts, fs.WithFollowSymlinks())
 	}
 	if !*disableCompression {
 		fsopts = append(fsopts, fs.WithCompression())
@@ -346,6 +350,11 @@ func loadEnvironment() {
 	if value := envVarLookup("ro", ""); value != "" {
 		if roVal, err := strconv.ParseBool(value); err == nil {
 			*readOnly = roVal
+		}
+	}
+	if value := envVarLookup("follow-symlinks", ""); value != "" {
+		if v, err := strconv.ParseBool(value); err == nil {
+			*followSymlinks = v
 		}
 	}
 	if value := envVarLookup("v1-allow-public", ""); value != "" {
