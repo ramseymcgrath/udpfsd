@@ -79,11 +79,6 @@ func NewSession(peerAddr net.UDPAddr, writeTo func(addr *net.UDPAddr, data []byt
 	// Single reusable timer
 	s.ackTimer = time.AfterFunc(time.Hour, s.ackTimerFunc)
 	s.ackTimer.Stop()
-	for i := range s.txBuffer {
-		s.txBuffer[i] = txPacket{
-			data: make([]byte, 1500),
-		}
-	}
 	return s
 }
 

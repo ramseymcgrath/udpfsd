@@ -192,6 +192,9 @@ func (s *Session) retransmitFrom(fromSeq uint16) int {
 	return len(batch)
 }
 
+// txPacketSize is the size of one retransmit slot.
+const txPacketSize = 1500
+
 // packDataPacket packs one DATA packet into the retransmit ring and advances send state.
 // Assumes the lock is acquired
 func (s *Session) packDataPacket(header, data []byte, fin bool) []byte {
@@ -204,7 +207,13 @@ func (s *Session) packDataPacket(header, data []byte, fin bool) []byte {
 		flags |= uint8(DataFlagFIN)
 	}
 
-	pkt := s.txBuffer[s.txWriteIndex].data[:hdrSize+padded+headerSize+dataHeaderSize]
+	// Retransmit slots are allocated on first use, so an idle or bogus peer
+	// doesn't cost 3 MB up front.
+	buf := s.txBuffer[s.txWriteIndex].data
+	if cap(buf) < txPacketSize {
+		buf = make([]byte, txPacketSize)
+	}
+	pkt := buf[:hdrSize+padded+headerSize+dataHeaderSize]
 
 	Header{PacketType: PacketData, SeqNr: s.txSeqNr}.Pack(pkt)
 	DataHeader{

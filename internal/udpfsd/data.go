@@ -36,12 +36,23 @@ func (s *Server) dataHandler() {
 	}
 }
 
+// maxPeers caps v1 sessions. Each one can hold a 128 KiB read buffer plus
+// up to 3 MB of retransmit slots.
+const maxPeers = 64
+
 func (s *Server) handleData(data []byte, addr *net.UDPAddr) {
-	// Get connection handle
+	key := addr.AddrPort()
 	s.Lock()
-	c, ok := s.cMap[addr.AddrPort()]
+	c, ok := s.cMap[key]
+	full := !ok && len(s.cMap) >= maxPeers
+	s.Unlock()
+	if full {
+		if s.verbose {
+			log.Printf("udpfsd/data: [%s]: dropped, %d peers already connected", addr, maxPeers)
+		}
+		return
+	}
 	if !ok {
-		log.Printf("[%s]: creating new connection", addr)
 		conn := s.dataConn
 		writeTo := func(a *net.UDPAddr, payload []byte) {
 			_, _ = conn.WriteToUDPAddrPort(payload, a.AddrPort())
@@ -55,20 +66,27 @@ func (s *Server) handleData(data []byte, addr *net.UDPAddr) {
 			),
 			time.Now(),
 		}
-		s.cMap[addr.AddrPort()] = c
-	} else {
-		// Update last seen time
-		c.lastSeen = time.Now()
 	}
-	s.Unlock()
 
 	payload, err := c.GetUDPRDMASession().ProcessDataPacket(data)
 	if err != nil {
+		if !ok {
+			// Only a valid packet creates a session.
+			c.Close()
+		}
 		if s.verbose {
 			log.Printf("udpfsd/data: [%s]: %v", addr, err)
 		}
 		return
 	}
+
+	s.Lock()
+	if !ok {
+		log.Printf("[%s]: creating new connection", addr)
+		s.cMap[key] = c
+	}
+	c.lastSeen = time.Now()
+	s.Unlock()
 
 	if payload != nil {
 		c.HandlePayload(addr, payload)
