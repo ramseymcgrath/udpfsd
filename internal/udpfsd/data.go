@@ -41,6 +41,9 @@ func (s *Server) dataHandler() {
 const maxPeers = 64
 
 func (s *Server) handleData(data []byte, addr *net.UDPAddr) {
+	if !s.allowed(addr) {
+		return
+	}
 	key := addr.AddrPort()
 	s.Lock()
 	c, ok := s.cMap[key]

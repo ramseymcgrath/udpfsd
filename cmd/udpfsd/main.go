@@ -37,6 +37,7 @@ var (
 	sectorSize           = flag.Int("sector-size", 512, "Sector size for block device\nEnvironment variable: SECTOR_SIZE")
 	readOnly             = flag.Bool("ro", false, "Serve in read-only mode\nEnvironment variable: RO")
 	verbose              = flag.Bool("verbose", false, "Verbose output\nEnvironment variable: VERBOSE")
+	v1AllowPublic        = flag.Bool("v1-allow-public", false, "v1 only: also serve clients with public IP addresses. v1 has no handshake, so a spoofed request can make the server send data to a third party; use -v2 for internet access instead\nEnvironment variable: V1_ALLOW_PUBLIC")
 	logMetrics           = flag.Bool("metrics", false, "Log metrics\nEnvironment variable: METRICS")
 	logMetricsPeriod     = flag.String("metrics-period", "", "Metric logging period in Go time.Duration format\nEnvironment variable: METRICS_PERIOD (default 1m = 1 minute)")
 	disableCompression   = flag.Bool("no-compression", false, fmt.Sprintf("Disable transparent decompression for %s\nEnvironment variable: NO_COMPRESSION", strings.Join(compression.GetSupportedFormats(), ", ")))
@@ -142,6 +143,11 @@ func main() {
 	}
 	if *logMetrics {
 		opts = append(opts, udpfsd.WithMetrics(metricsPeriod))
+	}
+	if *v1AllowPublic {
+		opts = append(opts, udpfsd.WithPublicClients())
+	} else {
+		log.Printf("v1 serves local network clients only (private, loopback, link-local and 100.64.0.0/10 addresses); use -v2 for internet access")
 	}
 	// Initialize server
 	server, err := udpfsd.New(opts...)
@@ -340,6 +346,11 @@ func loadEnvironment() {
 	if value := envVarLookup("ro", ""); value != "" {
 		if roVal, err := strconv.ParseBool(value); err == nil {
 			*readOnly = roVal
+		}
+	}
+	if value := envVarLookup("v1-allow-public", ""); value != "" {
+		if v, err := strconv.ParseBool(value); err == nil {
+			*v1AllowPublic = v
 		}
 	}
 	if value := envVarLookup("verbose", ""); value != "" {

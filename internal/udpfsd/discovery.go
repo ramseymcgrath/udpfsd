@@ -29,6 +29,9 @@ func (s *Server) discoveryHandler() {
 			// UDPRDMA discovery packet must be at least 6 bytes long
 			continue
 		}
+		if !s.allowed(addr) {
+			continue
+		}
 
 		reply, err := udprdma.ProcessDiscoveryPacket(buf[:n], udprdma.Service_UDPFS)
 		if err != nil {

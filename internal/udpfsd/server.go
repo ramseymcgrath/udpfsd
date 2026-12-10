@@ -38,8 +38,10 @@ type Server struct {
 	metricsLoggingPeriod time.Duration
 
 	sync.Mutex
-	verbose    bool
-	logMetrics bool
+	verbose     bool
+	logMetrics  bool
+	allowPublic bool
+	droppedOnce sync.Once
 }
 
 type peer struct {
@@ -70,6 +72,34 @@ func WithDataIP(ip string) func(s *Server) {
 		}
 	}
 }
+
+// WithPublicClients serves clients with public IP addresses too. By
+// default v1 answers only local addresses: it has no handshake, so a
+// request with a spoofed source would make it send data to a third party.
+func WithPublicClients() func(s *Server) {
+	return func(s *Server) {
+		s.allowPublic = true
+	}
+}
+
+// cgnat is 100.64.0.0/10 (RFC 6598), used by carrier NAT and Tailscale.
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// allowed reports whether v1 may answer addr.
+func (s *Server) allowed(addr *net.UDPAddr) bool {
+	if s.allowPublic {
+		return true
+	}
+	ip := addr.AddrPort().Addr().Unmap()
+	if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || cgnat.Contains(ip) {
+		return true
+	}
+	s.droppedOnce.Do(func() {
+		log.Printf("udpfsd: ignoring %s: v1 serves local network clients only (see -v1-allow-public, or use -v2)", ip)
+	})
+	return false
+}
+
 func WithVerbose() func(s *Server) {
 	return func(s *Server) {
 		s.verbose = true
