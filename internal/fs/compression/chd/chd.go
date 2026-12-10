@@ -127,8 +127,10 @@ func (c *CHD) parseHeader() error {
 	}
 	defer f.Close()
 
+	// ReadAt, not Read: a /dev/fd/N path shares its offset with the
+	// caller's descriptor on macOS.
 	header := make([]byte, 124)
-	if _, err := io.ReadFull(f, header); err != nil {
+	if _, err := f.ReadAt(header, 0); err != nil {
 		return err
 	}
 	if len(header) < 64 || string(header[0:8]) != "MComprHD" {

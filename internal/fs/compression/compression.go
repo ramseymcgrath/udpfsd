@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pcm720/udpfsd/internal/fs/compression/chd"
@@ -102,8 +103,9 @@ func GetStat(path string) os.FileInfo {
 
 // OpenFile is Open for an image the caller already opened (for example
 // through an os.Root, so the open can't leave the served directory). It
-// takes ownership of f. CHD is opened by libchdr from hostPath, so the
-// file at hostPath must still be the one the caller opened.
+// takes ownership of f. hostPath only picks the format: libchdr opens CHD
+// by name, so it gets /dev/fd/N for f rather than a path that could be
+// swapped after f was opened.
 func OpenFile(f *os.File, hostPath string, cacheSize int) interfaces.FileObject {
 	var br BlockReader
 	ext := strings.ToLower(filepath.Ext(hostPath))
@@ -121,12 +123,9 @@ func OpenFile(f *os.File, hostPath string, cacheSize int) interfaces.FileObject 
 		}
 		br = c
 	case slices.Contains(chd.Extensions, ext):
-		same := sameFile(f, hostPath)
+		// f stays open until libchdr has its own descriptor.
+		c, err := chd.Open(fdPath(f))
 		f.Close()
-		if !same {
-			return nil
-		}
-		c, err := chd.Open(hostPath)
 		if err != nil || c == nil {
 			return nil
 		}
@@ -152,9 +151,7 @@ func GetStatFile(f *os.File, hostPath string) os.FileInfo {
 	case slices.Contains(cso.Extensions, ext):
 		fstat = cso.GetStatFile(f)
 	case slices.Contains(chd.Extensions, ext):
-		if sameFile(f, hostPath) {
-			fstat = chd.GetStat(hostPath)
-		}
+		fstat = chd.GetStat(fdPath(f))
 	}
 	if fstat == nil {
 		return nil
@@ -162,12 +159,8 @@ func GetStatFile(f *os.File, hostPath string) os.FileInfo {
 	return fstat
 }
 
-// sameFile reports whether hostPath still names the file f has open.
-func sameFile(f *os.File, hostPath string) bool {
-	a, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	b, err := os.Stat(hostPath)
-	return err == nil && os.SameFile(a, b)
+// fdPath names the file f has open (Linux and macOS; CHD needs cgo, which
+// Windows builds don't use).
+func fdPath(f *os.File) string {
+	return "/dev/fd/" + strconv.Itoa(int(f.Fd()))
 }
